@@ -1,0 +1,160 @@
+use crate::db;
+use crate::lock::SetupLock;
+use crate::manifest::build_manifest;
+use crate::state::{load_state, state_path};
+use crate::util::normalize_path;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub root: String,
+    pub manifest: DoctorCheck,
+    pub db_state: DoctorCheck,
+    pub state: DoctorCheck,
+    pub lock: DoctorCheck,
+    pub runtime_writable: DoctorCheck,
+    pub manifest_hash: Option<String>,
+    pub db_hash: Option<String>,
+    pub state_manifest_hash: Option<String>,
+    pub state_db_hash: Option<String>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoctorCheck {
+    pub ok: bool,
+    pub detail: String,
+}
+
+impl DoctorCheck {
+    fn ok(detail: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            detail: detail.into(),
+        }
+    }
+
+    fn failed(detail: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            detail: detail.into(),
+        }
+    }
+}
+
+pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
+    let mut issues = Vec::new();
+
+    let (manifest, manifest_hash) = match build_manifest(root) {
+        Ok(manifest) => {
+            let detail = format!(
+                "{} entries, {} bytes hashed",
+                manifest.stats.entries, manifest.stats.bytes_hashed
+            );
+            (DoctorCheck::ok(detail), Some(manifest.manifest_hash))
+        }
+        Err(error) => {
+            let detail = error.to_string();
+            issues.push(format!("manifest: {detail}"));
+            (DoctorCheck::failed(detail), None)
+        }
+    };
+
+    let (db_state, db_hash) = match db::read_db_state(root) {
+        Ok(db_state) => {
+            let detail = format!(
+                "setup_module rows={}, patch_list rows={}",
+                db_state.setup_module.rows, db_state.patch_list.rows
+            );
+            (DoctorCheck::ok(detail), Some(db_state.hash))
+        }
+        Err(error) => {
+            let detail = error.to_string();
+            issues.push(format!("db_state: {detail}"));
+            (DoctorCheck::failed(detail), None)
+        }
+    };
+
+    let (state, state_manifest_hash, state_db_hash) = match load_state(root) {
+        Ok(Some(state)) => (
+            DoctorCheck::ok("state loaded"),
+            Some(state.last_success_manifest.manifest_hash),
+            state.last_success_db_state.map(|db_state| db_state.hash),
+        ),
+        Ok(None) if require_state => {
+            let detail = "state missing; run prime before enforce mode".to_string();
+            issues.push(format!("state: {detail}"));
+            (DoctorCheck::failed(detail), None, None)
+        }
+        Ok(None) => (
+            DoctorCheck::ok("state missing; first run will use native fallback"),
+            None,
+            None,
+        ),
+        Err(error) => {
+            let detail = error.to_string();
+            issues.push(format!("state: {detail}"));
+            (DoctorCheck::failed(detail), None, None)
+        }
+    };
+
+    let lock = match SetupLock::acquire(root) {
+        Ok(lock) => DoctorCheck::ok(format!("acquired {}", normalize_path(lock.path()))),
+        Err(error) => {
+            let detail = error.to_string();
+            issues.push(format!("lock: {detail}"));
+            DoctorCheck::failed(detail)
+        }
+    };
+
+    let runtime_writable = check_runtime_writable(root, &mut issues);
+    let ok = issues.is_empty();
+
+    DoctorReport {
+        ok,
+        root: normalize_path(root),
+        manifest,
+        db_state,
+        state,
+        lock,
+        runtime_writable,
+        manifest_hash,
+        db_hash,
+        state_manifest_hash,
+        state_db_hash,
+        issues,
+    }
+}
+
+fn check_runtime_writable(root: &Path, issues: &mut Vec<String>) -> DoctorCheck {
+    let path = state_path(root);
+    let Some(dir) = path.parent() else {
+        let detail = "state path has no parent".to_string();
+        issues.push(format!("runtime_writable: {detail}"));
+        return DoctorCheck::failed(detail);
+    };
+
+    if let Err(error) = fs::create_dir_all(dir) {
+        let detail = format!("cannot create {}: {error}", normalize_path(dir));
+        issues.push(format!("runtime_writable: {detail}"));
+        return DoctorCheck::failed(detail);
+    }
+
+    let probe = dir.join(".write-test.tmp");
+    if let Err(error) = fs::write(&probe, b"ok") {
+        let detail = format!("cannot write {}: {error}", normalize_path(&probe));
+        issues.push(format!("runtime_writable: {detail}"));
+        return DoctorCheck::failed(detail);
+    }
+
+    if let Err(error) = fs::remove_file(&probe) {
+        let detail = format!("cannot remove {}: {error}", normalize_path(&probe));
+        issues.push(format!("runtime_writable: {detail}"));
+        return DoctorCheck::failed(detail);
+    }
+
+    DoctorCheck::ok(format!("writable {}", normalize_path(dir)))
+}

@@ -1,0 +1,183 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RolloutRecommendation {
+    ReadyForEnforce,
+    NeedsMoreMonitorSamples,
+    ReviewMonitorFallbacks,
+    ReviewErrors,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RolloutSummary {
+    pub ready_for_enforce: bool,
+    pub recommendation: RolloutRecommendation,
+    pub min_monitor_samples: usize,
+    pub samples: usize,
+    pub monitor_samples: usize,
+    pub monitor_would_skip: usize,
+    pub monitor_would_native_fallback: usize,
+    pub monitor_with_errors: usize,
+    pub enforced_skips: usize,
+    pub native_fallbacks: usize,
+    pub dry_runs: usize,
+    pub state_updates: usize,
+    pub reason_counts: BTreeMap<String, usize>,
+    pub would_reason_counts: BTreeMap<String, usize>,
+}
+
+pub fn summarize(entries: &[serde_json::Value], min_monitor_samples: usize) -> RolloutSummary {
+    let mut summary = RolloutSummary {
+        ready_for_enforce: false,
+        recommendation: RolloutRecommendation::NeedsMoreMonitorSamples,
+        min_monitor_samples,
+        samples: entries.len(),
+        monitor_samples: 0,
+        monitor_would_skip: 0,
+        monitor_would_native_fallback: 0,
+        monitor_with_errors: 0,
+        enforced_skips: 0,
+        native_fallbacks: 0,
+        dry_runs: 0,
+        state_updates: 0,
+        reason_counts: BTreeMap::new(),
+        would_reason_counts: BTreeMap::new(),
+    };
+
+    for entry in entries {
+        if entry
+            .get("dry_run")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            summary.dry_runs += 1;
+        }
+        if entry
+            .get("state_updated")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+        {
+            summary.state_updates += 1;
+        }
+
+        let decision = entry.get("decision").unwrap_or(&serde_json::Value::Null);
+        let action = string_field(decision, "action");
+        let reason = string_field(decision, "reason");
+        let would_action = string_field(decision, "would_action");
+        let would_reason = string_field(decision, "would_reason");
+
+        if let Some(reason) = reason {
+            *summary.reason_counts.entry(reason.to_string()).or_insert(0) += 1;
+        }
+        if let Some(would_reason) = would_reason {
+            *summary
+                .would_reason_counts
+                .entry(would_reason.to_string())
+                .or_insert(0) += 1;
+        }
+
+        match action {
+            Some("skip") => summary.enforced_skips += 1,
+            Some("native_fallback") => summary.native_fallbacks += 1,
+            Some("monitor_only") => {
+                summary.monitor_samples += 1;
+                match would_action {
+                    Some("skip") => summary.monitor_would_skip += 1,
+                    Some("native_fallback") => summary.monitor_would_native_fallback += 1,
+                    _ => {}
+                }
+                if has_report_error(entry, decision) {
+                    summary.monitor_with_errors += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    summary.recommendation = if summary.monitor_with_errors > 0 {
+        RolloutRecommendation::ReviewErrors
+    } else if summary.monitor_samples < min_monitor_samples {
+        RolloutRecommendation::NeedsMoreMonitorSamples
+    } else if summary.monitor_would_native_fallback > 0
+        || summary.monitor_would_skip != summary.monitor_samples
+    {
+        RolloutRecommendation::ReviewMonitorFallbacks
+    } else {
+        RolloutRecommendation::ReadyForEnforce
+    };
+    summary.ready_for_enforce = summary.recommendation == RolloutRecommendation::ReadyForEnforce;
+    summary
+}
+
+fn string_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(|value| value.as_str())
+}
+
+fn has_report_error(entry: &serde_json::Value, decision: &serde_json::Value) -> bool {
+    entry
+        .get("state_load_error")
+        .is_some_and(|value| !value.is_null())
+        || entry
+            .get("native_error")
+            .is_some_and(|value| !value.is_null())
+        || entry
+            .get("state_capture_error")
+            .is_some_and(|value| !value.is_null())
+        || decision
+            .get("db_error")
+            .is_some_and(|value| !value.is_null())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ready_when_enough_monitor_samples_would_skip_without_errors() {
+        let entries = vec![
+            json!({"monitor": true, "decision": {"action": "monitor_only", "reason": "monitor_mode", "would_action": "skip", "would_reason": "manifest_match"}}),
+            json!({"monitor": true, "decision": {"action": "monitor_only", "reason": "monitor_mode", "would_action": "skip", "would_reason": "manifest_match"}}),
+        ];
+
+        let summary = summarize(&entries, 2);
+
+        assert!(summary.ready_for_enforce);
+        assert_eq!(
+            summary.recommendation,
+            RolloutRecommendation::ReadyForEnforce
+        );
+        assert_eq!(summary.monitor_would_skip, 2);
+    }
+
+    #[test]
+    fn not_ready_when_monitor_observed_fallback() {
+        let entries = vec![
+            json!({"monitor": true, "decision": {"action": "monitor_only", "reason": "monitor_mode", "would_action": "native_fallback", "would_reason": "manifest_missing"}}),
+        ];
+
+        let summary = summarize(&entries, 1);
+
+        assert!(!summary.ready_for_enforce);
+        assert_eq!(
+            summary.recommendation,
+            RolloutRecommendation::ReviewMonitorFallbacks
+        );
+        assert_eq!(summary.monitor_would_native_fallback, 1);
+    }
+
+    #[test]
+    fn errors_block_enforce_recommendation() {
+        let entries = vec![
+            json!({"monitor": true, "state_load_error": "bad", "decision": {"action": "monitor_only", "reason": "monitor_mode", "would_action": "skip", "would_reason": "manifest_match"}}),
+        ];
+
+        let summary = summarize(&entries, 1);
+
+        assert!(!summary.ready_for_enforce);
+        assert_eq!(summary.recommendation, RolloutRecommendation::ReviewErrors);
+        assert_eq!(summary.monitor_with_errors, 1);
+    }
+}

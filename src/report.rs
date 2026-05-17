@@ -1,0 +1,83 @@
+use crate::decision::Decision;
+use crate::util::unix_now;
+use serde::{Deserialize, Serialize};
+
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Upgrade,
+    Prime,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunMetrics {
+    pub lock_wait_ms: Option<u128>,
+    pub manifest_ms: Option<u128>,
+    pub state_load_ms: Option<u128>,
+    pub db_probe_ms: Option<u128>,
+    pub decision_ms: Option<u128>,
+    pub native_ms: Option<u128>,
+    pub post_native_manifest_ms: Option<u128>,
+    pub post_native_db_probe_ms: Option<u128>,
+    pub state_write_ms: Option<u128>,
+    pub total_ms: Option<u128>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunReport {
+    pub schema_version: u32,
+    pub tool_version: String,
+    pub generated_at_unix: u64,
+    pub operation: Operation,
+    pub dry_run: bool,
+    pub monitor: bool,
+    pub force_native: bool,
+    pub keep_generated: bool,
+    pub lock_path: Option<String>,
+    pub native_command: Vec<String>,
+    pub native_executed: bool,
+    pub state_load_error: Option<String>,
+    pub native_exit_code: Option<i32>,
+    pub native_error: Option<String>,
+    pub state_capture_error: Option<String>,
+    pub state_updated: bool,
+    pub decision: Decision,
+    pub metrics: RunMetrics,
+}
+
+impl RunReport {
+    pub fn new(
+        operation: Operation,
+        dry_run: bool,
+        monitor: bool,
+        force_native: bool,
+        keep_generated: bool,
+        lock_path: Option<String>,
+        native_command: Vec<String>,
+        decision: Decision,
+        metrics: RunMetrics,
+    ) -> Self {
+        Self {
+            schema_version: REPORT_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            generated_at_unix: unix_now(),
+            operation,
+            dry_run,
+            monitor,
+            force_native,
+            keep_generated,
+            lock_path,
+            native_command,
+            native_executed: false,
+            state_load_error: None,
+            native_exit_code: None,
+            native_error: None,
+            state_capture_error: None,
+            state_updated: false,
+            decision,
+            metrics,
+        }
+    }
+}

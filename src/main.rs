@@ -7,6 +7,7 @@ mod lock;
 mod manifest;
 mod native;
 mod recurring;
+mod recurring_executor;
 mod report;
 mod rollout;
 mod state;
@@ -23,6 +24,7 @@ use native::{
     replay_native_output, replay_native_output_with_cleanup, run_native_upgrade, NativeUpgrade,
 };
 use recurring::{build_recurring_plan, RecurringAction, RecurringPlan};
+use recurring_executor::{can_execute_plan, execute_recurring_handlers, has_handlers_to_execute};
 use report::{Operation, RunMetrics, RunReport};
 use state::{append_history, load_state, read_history, write_last_decision, write_state, State};
 use std::path::{Path, PathBuf};
@@ -340,10 +342,21 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
 
     if config.dry_run {
         persist_report(&root, &mut report, total_start)?;
-        println!(
-            "se-updater: dry-run would execute: {}",
-            native_upgrade.command_preview().join(" ")
-        );
+        if decision.action == DecisionAction::Skip {
+            if recurring_plan
+                .as_ref()
+                .is_some_and(|plan| has_handlers_to_execute(plan))
+            {
+                println!("se-updater: dry-run would execute recurring bridge handlers and skip native setup:upgrade");
+            } else {
+                println!("se-updater: dry-run would skip native setup:upgrade");
+            }
+        } else {
+            println!(
+                "se-updater: dry-run would execute: {}",
+                native_upgrade.command_preview().join(" ")
+            );
+        }
         return Ok(());
     }
 
@@ -352,23 +365,57 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             .as_ref()
             .and_then(|state| state.native_output_for(config.keep_generated))
         {
-            let side_effect_start = Instant::now();
-            match run_skip_side_effects(&root, config.keep_generated) {
-                Ok(cleanup_output) => {
-                    report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
-                    persist_report(&root, &mut report, total_start)?;
-                    if config.keep_generated {
-                        replay_native_output(cached_output);
-                    } else {
-                        replay_native_output_with_cleanup(cached_output, &cleanup_output.messages);
+            if let Some(plan) = recurring_plan
+                .as_ref()
+                .filter(|plan| has_handlers_to_execute(plan))
+            {
+                let recurring_execute_start = Instant::now();
+                match execute_recurring_handlers(&root, plan) {
+                    Ok(result) => {
+                        report.metrics.recurring_execute_ms =
+                            Some(elapsed_ms(recurring_execute_start));
+                        report.recurring_executor_result = Some(result);
                     }
-                    return Ok(());
+                    Err(error) => {
+                        report.metrics.recurring_execute_ms =
+                            Some(elapsed_ms(recurring_execute_start));
+                        report.recurring_executor_error = Some(format!(
+                            "recurring executor failed; executing native setup:upgrade: {error}"
+                        ));
+                        report.state_capture_error = report.recurring_executor_error.clone();
+                    }
                 }
-                Err(error) => {
-                    report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
-                    report.state_capture_error = Some(format!(
-                        "skip side effects failed; executing native setup:upgrade: {error}"
-                    ));
+                if report.recurring_executor_error.is_some() {
+                    report.native_executed = true;
+                } else {
+                    // Recurring handlers are now applied; continue with native-compatible skip side effects.
+                }
+            }
+            if report.recurring_executor_error.is_some() {
+                // Fall through to native fallback below. Some recurring handlers may have run, but
+                // native Magento is the fail-closed completion path for partial bridge failures.
+            } else {
+                let side_effect_start = Instant::now();
+                match run_skip_side_effects(&root, config.keep_generated) {
+                    Ok(cleanup_output) => {
+                        report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+                        persist_report(&root, &mut report, total_start)?;
+                        if config.keep_generated {
+                            replay_native_output(cached_output);
+                        } else {
+                            replay_native_output_with_cleanup(
+                                cached_output,
+                                &cleanup_output.messages,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+                        report.state_capture_error = Some(format!(
+                            "skip side effects failed; executing native setup:upgrade: {error}"
+                        ));
+                    }
                 }
             }
         } else {
@@ -449,7 +496,7 @@ fn apply_recurring_gate(
     match build_recurring_plan(root) {
         Ok(plan) => {
             let elapsed = Some(elapsed_ms(start));
-            if plan.has_blockers() {
+            if plan.has_blockers() && !can_execute_plan(&plan) {
                 (
                     decision::recurring_setup_required(decision),
                     Some(plan),
@@ -578,6 +625,10 @@ fn print_recurring_gate(plan: Option<&RecurringPlan>, error: Option<&str>, verbo
     if !plan.has_blockers() {
         println!("recurring_blockers: none");
         return;
+    }
+
+    if can_execute_plan(plan) && has_handlers_to_execute(plan) {
+        println!("recurring_bridge_executable: true");
     }
 
     println!("recurring_blockers:");

@@ -44,6 +44,7 @@ pub enum DecisionReason {
     ForceNative,
     MonitorMode,
     UnsupportedNativeArgs,
+    RecurringSetupPresent,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -267,6 +268,7 @@ pub fn unsupported_native_args(
     decision
 }
 
+#[cfg(test)]
 pub fn monitor_only(
     manifest: &Manifest,
     state: Option<&State>,
@@ -286,7 +288,13 @@ pub fn monitor_decision(mut decision: Decision) -> Decision {
     decision
 }
 
-pub fn diff_manifests(previous: &Manifest, current: &Manifest) -> ManifestDiff {
+pub fn recurring_setup_required(mut decision: Decision) -> Decision {
+    decision.action = DecisionAction::NativeFallback;
+    decision.reason = DecisionReason::RecurringSetupPresent;
+    decision
+}
+
+fn diff_manifests(previous: &Manifest, current: &Manifest) -> ManifestDiff {
     let previous_entries = entry_map(&previous.entries);
     let current_entries = entry_map(&current.entries);
 
@@ -409,6 +417,24 @@ mod tests {
         assert_eq!(decision.action, DecisionAction::NativeFallback);
         assert_eq!(decision.reason, DecisionReason::DbVerificationFailed);
         assert_eq!(decision.db_error.as_deref(), Some("db unavailable"));
+    }
+
+    #[test]
+    fn recurring_setup_gate_can_force_native_after_inputs_match() {
+        let manifest = manifest("manifest-a");
+        let db_state = db_state("db-a");
+        let state = State::new(manifest.clone(), Some(db_state.clone()));
+
+        let decision = evaluate(&manifest, Some(&state), Some(&db_state), None);
+        assert_eq!(decision.action, DecisionAction::Skip);
+        assert_eq!(decision.reason, DecisionReason::ManifestMatch);
+
+        let gated = recurring_setup_required(decision);
+
+        assert_eq!(gated.action, DecisionAction::NativeFallback);
+        assert_eq!(gated.reason, DecisionReason::RecurringSetupPresent);
+        assert_eq!(gated.file_manifest_match, true);
+        assert_eq!(gated.db_state_match, Some(true));
     }
 
     #[test]

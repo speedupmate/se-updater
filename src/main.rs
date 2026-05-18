@@ -1,3 +1,4 @@
+mod cleanup;
 mod db;
 mod decision;
 mod doctor;
@@ -5,18 +6,23 @@ mod error;
 mod lock;
 mod manifest;
 mod native;
+mod recurring;
 mod report;
 mod rollout;
 mod state;
 mod util;
 
 use clap::{Args, Parser, Subcommand};
+use cleanup::run_skip_side_effects;
 use db::DbState;
 use decision::{Decision, DecisionAction};
 use error::{Error, Result};
 use lock::SetupLock;
 use manifest::build_manifest;
-use native::{run_native_upgrade, NativeUpgrade};
+use native::{
+    replay_native_output, replay_native_output_with_cleanup, run_native_upgrade, NativeUpgrade,
+};
+use recurring::{build_recurring_plan, RecurringAction, RecurringPlan};
 use report::{Operation, RunMetrics, RunReport};
 use state::{append_history, load_state, read_history, write_last_decision, write_state, State};
 use std::path::{Path, PathBuf};
@@ -45,6 +51,7 @@ enum Commands {
     History(HistoryCommand),
     Doctor(DoctorCommand),
     Rollout(RolloutCommand),
+    RecurringPlan(StatusCommand),
 }
 
 #[derive(Debug, Args)]
@@ -164,11 +171,14 @@ fn run() -> Result<()> {
             } else {
                 decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
             };
+            let (decision, recurring_plan, recurring_error, _) =
+                apply_recurring_gate(&root, decision);
             if command.json {
                 print_json(&decision, false)?;
             } else {
                 print_decision(&decision);
                 print_state_error(state_error.as_deref());
+                print_recurring_gate(recurring_plan.as_ref(), recurring_error.as_deref(), false);
             }
         }
         Commands::Explain(command) => {
@@ -180,11 +190,14 @@ fn run() -> Result<()> {
             } else {
                 decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
             };
+            let (decision, recurring_plan, recurring_error, _) =
+                apply_recurring_gate(&root, decision);
             if command.json {
                 print_json(&decision, false)?;
             } else {
                 print_decision(&decision);
                 print_state_error(state_error.as_deref());
+                print_recurring_gate(recurring_plan.as_ref(), recurring_error.as_deref(), true);
                 print_changes(&decision);
             }
         }
@@ -222,6 +235,14 @@ fn run() -> Result<()> {
             }
         }
         Commands::Rollout(command) => print_rollout(&root, command)?,
+        Commands::RecurringPlan(command) => {
+            let plan = build_recurring_plan(&root)?;
+            if command.json {
+                print_json(&plan, false)?;
+            } else {
+                print_recurring_plan(&plan);
+            }
+        }
     }
 
     Ok(())
@@ -265,26 +286,29 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     };
 
     let decision_start = Instant::now();
-    let decision = if config.force_native {
+    let mut decision = if config.force_native {
         decision::forced_native(&manifest, state.as_ref(), db_state.as_ref(), db_error)
     } else if native_upgrade.has_extra_args() {
         decision::unsupported_native_args(&manifest, state.as_ref(), db_state.as_ref(), db_error)
-    } else if config.monitor {
-        if state_load_error.is_some() {
-            decision::monitor_decision(decision::state_invalid(
-                &manifest,
-                db_state.as_ref(),
-                db_error,
-            ))
-        } else {
-            decision::monitor_only(&manifest, state.as_ref(), db_state.as_ref(), db_error)
-        }
     } else if state_load_error.is_some() {
         decision::state_invalid(&manifest, db_state.as_ref(), db_error)
     } else {
         decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
     };
     metrics.decision_ms = Some(elapsed_ms(decision_start));
+
+    let (recurring_decision, recurring_plan, recurring_error, recurring_plan_ms) =
+        if config.force_native || native_upgrade.has_extra_args() {
+            (decision, None, None, None)
+        } else {
+            apply_recurring_gate(&root, decision)
+        };
+    decision = if config.monitor {
+        decision::monitor_decision(recurring_decision)
+    } else {
+        recurring_decision
+    };
+    metrics.recurring_plan_ms = recurring_plan_ms;
     let native_command = native_upgrade.command_preview();
     let mut report = RunReport::new(
         config.operation,
@@ -298,21 +322,20 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         metrics,
     );
     report.state_load_error = state_load_error;
+    report.recurring_plan = recurring_plan.clone();
+    report.recurring_plan_error = recurring_error.clone();
+    if let Some(error) = &recurring_error {
+        report.state_capture_error = Some(format!("recurring plan failed: {error}"));
+    }
 
     if config.explain || config.dry_run {
         print_decision(&decision);
-        print_changes(&decision);
-    }
-
-    if decision.action == DecisionAction::Skip {
-        persist_report(&root, &mut report, total_start)?;
-        println!(
-            "se-updater: skipping native setup:upgrade, reason={:?}, manifest={}, db={}",
-            decision.reason,
-            decision.manifest_hash,
-            decision.db_hash.as_deref().unwrap_or("unknown")
+        print_recurring_gate(
+            recurring_plan.as_ref(),
+            recurring_error.as_deref(),
+            config.explain,
         );
-        return Ok(());
+        print_changes(&decision);
     }
 
     if config.dry_run {
@@ -324,19 +347,54 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         return Ok(());
     }
 
+    if decision.action == DecisionAction::Skip {
+        if let Some(cached_output) = state
+            .as_ref()
+            .and_then(|state| state.native_output_for(config.keep_generated))
+        {
+            let side_effect_start = Instant::now();
+            match run_skip_side_effects(&root, config.keep_generated) {
+                Ok(cleanup_output) => {
+                    report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+                    persist_report(&root, &mut report, total_start)?;
+                    if config.keep_generated {
+                        replay_native_output(cached_output);
+                    } else {
+                        replay_native_output_with_cleanup(cached_output, &cleanup_output.messages);
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+                    report.state_capture_error = Some(format!(
+                        "skip side effects failed; executing native setup:upgrade: {error}"
+                    ));
+                }
+            }
+        } else {
+            report.state_capture_error = Some(
+                "matching state does not contain cached native output for requested generated-file mode; executing native setup:upgrade to refresh output-compatible state"
+                    .to_string(),
+            );
+        }
+    }
+
     report.native_executed = true;
     let native_start = Instant::now();
     let native_result = run_native_upgrade(&root, &native_upgrade);
     report.metrics.native_ms = Some(elapsed_ms(native_start));
 
-    if let Err(error) = native_result {
-        if let Error::NativeExit(code) = &error {
-            report.native_exit_code = Some(*code);
+    let native_output = match native_result {
+        Ok(output) => output,
+        Err(error) => {
+            if let Error::NativeExit(code) = &error {
+                report.native_exit_code = Some(*code);
+            }
+            report.native_error = Some(error.to_string());
+            persist_report(&root, &mut report, total_start)?;
+            return Err(error);
         }
-        report.native_error = Some(error.to_string());
-        persist_report(&root, &mut report, total_start)?;
-        return Err(error);
-    }
+    };
     report.native_exit_code = Some(0);
 
     let post_manifest_start = Instant::now();
@@ -358,12 +416,57 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
     let state_write_start = Instant::now();
-    write_state(&root, &State::new(successful_manifest, successful_db_state))?;
+    write_state(
+        &root,
+        &State::new_with_native_output(
+            successful_manifest,
+            successful_db_state,
+            native_output,
+            state.as_ref(),
+        ),
+    )?;
     report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
     report.state_updated = true;
 
     persist_report(&root, &mut report, total_start)?;
     Ok(())
+}
+
+fn apply_recurring_gate(
+    root: &Path,
+    decision: Decision,
+) -> (
+    Decision,
+    Option<RecurringPlan>,
+    Option<String>,
+    Option<u128>,
+) {
+    if decision.action != DecisionAction::Skip {
+        return (decision, None, None, None);
+    }
+
+    let start = Instant::now();
+    match build_recurring_plan(root) {
+        Ok(plan) => {
+            let elapsed = Some(elapsed_ms(start));
+            if plan.has_blockers() {
+                (
+                    decision::recurring_setup_required(decision),
+                    Some(plan),
+                    None,
+                    elapsed,
+                )
+            } else {
+                (decision, Some(plan), None, elapsed)
+            }
+        }
+        Err(error) => (
+            decision::recurring_setup_required(decision),
+            None,
+            Some(error.to_string()),
+            Some(elapsed_ms(start)),
+        ),
+    }
 }
 
 fn persist_report(root: &Path, report: &mut RunReport, total_start: Instant) -> Result<()> {
@@ -426,6 +529,77 @@ fn print_counts(label: &str, counts: &std::collections::BTreeMap<String, usize>)
     println!("{label}:");
     for (key, count) in counts {
         println!("  - {key}: {count}");
+    }
+}
+
+fn print_recurring_plan(plan: &RecurringPlan) {
+    println!("enabled_modules: {}", plan.enabled_modules);
+    println!("recurring_handlers: {}", plan.summary.handlers);
+    println!("schema_handlers: {}", plan.summary.schema_handlers);
+    println!("data_handlers: {}", plan.summary.data_handlers);
+    println!("predicate_skips: {}", plan.summary.predicate_skips);
+    println!("requires_native: {}", plan.summary.requires_native);
+    println!("unknown: {}", plan.summary.unknown);
+    if plan.handlers.is_empty() {
+        println!("handlers: none");
+        return;
+    }
+
+    println!("handlers:");
+    for handler in &plan.handlers {
+        println!(
+            "  - {} {:?} {:?}: {}",
+            handler.module, handler.kind, handler.action, handler.reason
+        );
+    }
+}
+
+fn print_recurring_gate(plan: Option<&RecurringPlan>, error: Option<&str>, verbose: bool) {
+    if let Some(error) = error {
+        println!("recurring_plan_error: {error}");
+        return;
+    }
+
+    let Some(plan) = plan else {
+        return;
+    };
+
+    println!("recurring_handlers: {}", plan.summary.handlers);
+    println!(
+        "recurring_predicate_skips: {}",
+        plan.summary.predicate_skips
+    );
+    println!(
+        "recurring_requires_native: {}",
+        plan.summary.requires_native
+    );
+    println!("recurring_unknown: {}", plan.summary.unknown);
+
+    if !plan.has_blockers() {
+        println!("recurring_blockers: none");
+        return;
+    }
+
+    println!("recurring_blockers:");
+    for handler in plan.blockers() {
+        println!(
+            "  - {} {:?} {:?}: {}",
+            handler.module, handler.kind, handler.action, handler.reason
+        );
+    }
+
+    if verbose {
+        println!("recurring_predicate_skips:");
+        for handler in plan
+            .handlers
+            .iter()
+            .filter(|handler| handler.action == RecurringAction::PredicateSkip)
+        {
+            println!(
+                "  - {} {:?}: {}",
+                handler.module, handler.kind, handler.reason
+            );
+        }
     }
 }
 

@@ -10,8 +10,9 @@ Measured on this application:
 
 ```text
 native setup:upgrade default: 56.32s real
-current compliant se-updater status: NativeFallback / RecurringSetupPresent
-recurring setup handlers detected: 23
+bridge-backed se-updater default skip: 33.09s real
+bridge-backed se-updater --keep-generated skip: 24.24s real
+recurring setup handlers detected: 23; predicate-skipped: 18; bridge-executed: 5
 manifest_ms: about 80-90ms
 db_probe_ms: about 22-23ms
 ```
@@ -37,6 +38,8 @@ On a proven skip, `se-updater upgrade` still preserves native command side effec
 - It replaces the cleanup section with current cleanup messages for default mode.
 
 Native Magento remains the only executor for real setup changes. When native fallback runs, `se-updater` streams stdout/stderr live to the terminal while also capturing the same bytes for trusted output snapshots after success. Default `upgrade` stdout must remain native-compatible; recurring predicate-skip details are written to reports/history and shown only by diagnostic commands such as `--explain` or `recurring-plan`.
+
+Recurring side-effect handlers that still run on every no-op upgrade are executed by a constrained PHP bridge only when all handlers are known and allowlisted. Current allowlisted bridge handlers are `Magento_Theme`, `Magento_Indexer`, `Magento_MessageQueue`, `Magento_ConfigurableSampleData`, and `Adyen_Payment`. Unknown recurring handlers still force full native fallback.
 
 ## What Is Tracked
 
@@ -255,11 +258,11 @@ Current completed verification:
 
 ```text
 cargo fmt -- --check: passed
-cargo test: 29 passed
+cargo test: 31 passed
 cargo build: passed
 native fallback output: streamed live while captured for state cache
-status: NativeFallback / RecurringSetupPresent on this application while 10 recurring handlers remain unknown
-recurring setup handlers detected: 23; certified predicate-skips: 13
+status: Skip / ManifestMatch with recurring_bridge_executable=true on this application
+recurring setup handlers detected: 23; certified predicate-skips: 18; recurring bridge handlers: 5
 --keep-generated output replay: byte-for-byte verified before recurring gate
 default output replay: byte-for-byte verified from `Updating modules:` onward before recurring gate
 ```

@@ -110,6 +110,207 @@ function se_updater_external_fk_predicate(PDO $pdo, string $prefix, ?object $obj
     }
 }
 
+function se_updater_amqp_topology_predicate(?object $objectManager): array {
+    $predicate = 'no_amqp_topology_resources';
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'Magento object manager unavailable for AMQP topology lookup',
+        ];
+    }
+
+    try {
+        $topologyConfig = $objectManager->get(
+            \Magento\Framework\MessageQueue\Topology\ConfigInterface::class
+        );
+        $connectionTypeResolver = $objectManager->get(
+            \Magento\Framework\Amqp\ConnectionTypeResolver::class
+        );
+        $amqpResources = 0;
+        foreach ($topologyConfig->getQueues() as $queue) {
+            if ($connectionTypeResolver->getConnectionType($queue->getConnection()) === 'amqp') {
+                $amqpResources++;
+            }
+        }
+        foreach ($topologyConfig->getExchanges() as $exchange) {
+            if ($connectionTypeResolver->getConnectionType($exchange->getConnection()) === 'amqp') {
+                $amqpResources++;
+            }
+        }
+        if ($amqpResources === 0) {
+            return [
+                'action' => 'predicate_skip',
+                'predicate' => $predicate,
+                'reason' => 'no AMQP queue or exchange topology resources target an AMQP connection',
+            ];
+        }
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => $amqpResources . ' AMQP topology resources require native broker installation attempt',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'AMQP topology predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
+function se_updater_integration_predicate(?object $objectManager): array {
+    $predicate = 'no_config_based_integrations';
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'Magento object manager unavailable for integration config lookup',
+        ];
+    }
+
+    try {
+        $integrationConfig = $objectManager->get(\Magento\Integration\Model\ConsolidatedConfig::class);
+        $integrations = $integrationConfig->getIntegrations();
+        if (empty($integrations)) {
+            return [
+                'action' => 'predicate_skip',
+                'predicate' => $predicate,
+                'reason' => 'no config-based integrations are declared',
+            ];
+        }
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => count($integrations) . ' config-based integrations require native processing',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'integration config predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
+function se_updater_data_exporter_predicate(?object $objectManager): array {
+    $predicate = 'data_exporter_feed_indexers_scheduled';
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'Magento object manager unavailable for data exporter indexer lookup',
+        ];
+    }
+
+    try {
+        $indexerCollection = $objectManager->get(\Magento\Indexer\Model\Indexer\Collection::class);
+        $actionFactory = $objectManager->get(\Magento\Framework\Indexer\ActionFactory::class);
+        $feedIndexers = 0;
+        $notScheduled = [];
+        foreach ($indexerCollection->getItems() as $indexer) {
+            try {
+                $indexerAction = $actionFactory->create($indexer->getActionClass());
+            } catch (Throwable $e) {
+                continue;
+            }
+            if ($indexerAction instanceof \Magento\DataExporter\Model\Indexer\FeedIndexer) {
+                $feedIndexers++;
+                if ($indexer->isScheduled() === false) {
+                    $notScheduled[] = $indexer->getId();
+                }
+            }
+        }
+        if (!empty($notScheduled)) {
+            return [
+                'action' => 'requires_native',
+                'predicate' => $predicate,
+                'reason' => 'feed indexers not scheduled: ' . implode(', ', array_slice($notScheduled, 0, 10)),
+            ];
+        }
+        return [
+            'action' => 'predicate_skip',
+            'predicate' => $predicate,
+            'reason' => $feedIndexers . ' data exporter feed indexers are already scheduled',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'data exporter predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
+function se_updater_sales_sequence_predicate(PDO $pdo, string $prefix, ?object $objectManager): array {
+    $predicate = 'sales_sequence_default_metadata_exists';
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'Magento object manager unavailable for sales sequence entity lookup',
+        ];
+    }
+    if (!se_updater_table_exists($pdo, $prefix, 'sales_sequence_meta')) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => 'sales_sequence_meta table is missing',
+        ];
+    }
+
+    try {
+        $entityPool = $objectManager->get(\Magento\SalesSequence\Model\EntityPool::class);
+        $entities = $entityPool->getEntities();
+        $checked = 0;
+        foreach ([0, 1] as $storeId) {
+            foreach ($entities as $entityType) {
+                $entityType = (string)$entityType;
+                if (!preg_match('/^[A-Za-z0-9_]+$/', $entityType)) {
+                    return [
+                        'action' => 'unknown',
+                        'predicate' => $predicate,
+                        'reason' => 'unsafe sales sequence entity type: ' . $entityType,
+                    ];
+                }
+                $expected = $prefix . 'sequence_' . $entityType . '_' . $storeId;
+                $stmt = $pdo->prepare(
+                    'SELECT sequence_table FROM ' . se_updater_table($prefix, 'sales_sequence_meta')
+                    . ' WHERE entity_type = ? AND store_id = ?'
+                );
+                $stmt->execute([$entityType, $storeId]);
+                $sequenceTable = $stmt->fetchColumn();
+                if ($sequenceTable === false) {
+                    return [
+                        'action' => 'requires_native',
+                        'predicate' => $predicate,
+                        'reason' => 'missing sales sequence metadata for ' . $entityType . ' store ' . $storeId,
+                    ];
+                }
+                if ((string)$sequenceTable !== $expected) {
+                    return [
+                        'action' => 'requires_native',
+                        'predicate' => $predicate,
+                        'reason' => 'sales sequence metadata for ' . $entityType . ' store ' . $storeId . ' points to ' . $sequenceTable . ', expected ' . $expected,
+                    ];
+                }
+                $checked++;
+            }
+        }
+        return [
+            'action' => 'predicate_skip',
+            'predicate' => $predicate,
+            'reason' => $checked . ' default sales sequence metadata rows already match native defaults',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'sales sequence predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
 function se_updater_handler(string $module, string $kind, string $className, string $path, array $classification): array {
     return [
         'module' => $module,
@@ -182,6 +383,62 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
 
     if ($kind === 'schema' && isset($externalFkPredicates[$module])) {
         return se_updater_external_fk_predicate($pdo, $prefix, $objectManager, $externalFkPredicates[$module]);
+    }
+
+    if ($module === 'Magento_Amqp' && $kind === 'schema') {
+        return se_updater_amqp_topology_predicate($objectManager);
+    }
+
+    if ($module === 'Magento_Theme' && $kind === 'data') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'theme_registration_and_design_config_reindex_run_each_time',
+            'reason' => 'native handler reindexes design_config_grid and registers filesystem themes',
+        ];
+    }
+
+    if ($module === 'Magento_Indexer' && $kind === 'schema') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'indexer_state_and_mview_subscription_refresh_run_each_time',
+            'reason' => 'native handler validates indexer hashes and refreshes scheduled mview subscriptions',
+        ];
+    }
+
+    if ($module === 'Magento_Integration' && $kind === 'schema') {
+        return se_updater_integration_predicate($objectManager);
+    }
+
+    if ($module === 'Magento_SalesSequence' && ($kind === 'schema' || $kind === 'data')) {
+        return se_updater_sales_sequence_predicate($pdo, $prefix, $objectManager);
+    }
+
+    if ($module === 'Magento_DataExporter' && $kind === 'schema') {
+        return se_updater_data_exporter_predicate($objectManager);
+    }
+
+    if ($module === 'Magento_MessageQueue' && $kind === 'schema') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'message_queue_poison_pill_written_each_run',
+            'reason' => 'native handler writes a new queue poison pill version after each setup:upgrade',
+        ];
+    }
+
+    if ($module === 'Magento_ConfigurableSampleData' && $kind === 'data') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'sample_data_full_reindex_runs_each_time',
+            'reason' => 'native handler performs full reindex for all indexers',
+        ];
+    }
+
+    if ($module === 'Adyen_Payment' && $kind === 'data') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'adyen_payment_method_activation_writes_config_each_time',
+            'reason' => 'native handler saves Adyen payment method active flags through config writer',
+        ];
     }
 
     if ($module === 'Magento_Customer' && $kind === 'data') {

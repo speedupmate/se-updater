@@ -27,6 +27,15 @@ pub enum Error {
     #[error("recurring setup probe failed with exit code {code:?}: {stderr}")]
     RecurringProbeExit { code: Option<i32>, stderr: String },
 
+    #[error("recurring executor cannot run handler: {0}")]
+    RecurringExecutorUnsupported(String),
+
+    #[error("recurring executor failed to start php: {0}")]
+    RecurringExecutorStart(std::io::Error),
+
+    #[error("recurring executor failed with exit code {code:?}: {stderr}")]
+    RecurringExecutorExit { code: Option<i32>, stderr: String },
+
     #[error("skip cache maintenance failed to start php: {0}")]
     CacheMaintenanceStart(std::io::Error),
 

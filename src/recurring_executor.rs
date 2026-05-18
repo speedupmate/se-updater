@@ -76,6 +76,7 @@ try {
             : ($moduleResource->getDataVersion($module) ?: '');
         $context = new \Magento\Setup\Model\ModuleContext($version);
 
+        $handlerStart = microtime(true);
         if (!$dryRun) {
             $instance = $objectManager->create($className);
             if ($kind === 'schema' && !$instance instanceof \Magento\Framework\Setup\InstallSchemaInterface) {
@@ -86,12 +87,14 @@ try {
             }
             $instance->install($setup, $context);
         }
+        $elapsedMs = (int)round((microtime(true) - $handlerStart) * 1000);
 
         $executed[] = [
             'module' => $module,
             'kind' => $kind,
             'class_name' => $className,
             'dry_run' => $dryRun,
+            'elapsed_ms' => $elapsedMs,
         ];
     }
 
@@ -126,6 +129,7 @@ pub struct RecurringExecutedHandler {
     pub kind: RecurringKind,
     pub class_name: String,
     pub dry_run: bool,
+    pub elapsed_ms: u128,
 }
 
 pub fn has_handlers_to_execute(plan: &RecurringPlan) -> bool {

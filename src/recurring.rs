@@ -29,6 +29,12 @@ function se_updater_table_exists(PDO $pdo, string $prefix, string $name): bool {
     return (bool)$stmt->fetchColumn();
 }
 
+function se_updater_physical_table_exists(PDO $pdo, string $name): bool {
+    $stmt = $pdo->prepare('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?');
+    $stmt->execute([$name]);
+    return (bool)$stmt->fetchColumn();
+}
+
 function se_updater_column_is_primary(PDO $pdo, string $prefix, string $table, string $column): bool {
     $stmt = $pdo->prepare('SELECT COLUMN_KEY FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?');
     $stmt->execute([$prefix . $table, $column]);
@@ -242,6 +248,163 @@ function se_updater_data_exporter_predicate(?object $objectManager): array {
     }
 }
 
+function se_updater_trigger_statements(array $statements): array {
+    if (empty($statements)) {
+        return [];
+    }
+
+    $first = array_shift($statements);
+    $result = [];
+    if (str_contains($first, 'SET')) {
+        foreach (explode(PHP_EOL, $first) as $statement) {
+            $statement = trim($statement);
+            if ($statement !== '') {
+                $result[] = $statement;
+            }
+        }
+    } else {
+        $result[] = $first;
+    }
+
+    foreach ($statements as $statement) {
+        $statement = trim($statement);
+        if ($statement !== '') {
+            $result[] = $statement;
+        }
+    }
+
+    return $result;
+}
+
+function se_updater_indexer_predicate(PDO $pdo, string $prefix, ?object $objectManager): array {
+    $predicate = 'indexer_state_hashes_and_mview_triggers_match';
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'Magento object manager unavailable for indexer and mview config lookup',
+        ];
+    }
+    if (!se_updater_table_exists($pdo, $prefix, 'indexer_state')) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => 'indexer_state table is missing',
+        ];
+    }
+    if (!se_updater_table_exists($pdo, $prefix, 'mview_state')) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => 'mview_state table is missing',
+        ];
+    }
+
+    try {
+        $indexerConfig = $objectManager->get(\Magento\Framework\Indexer\ConfigInterface::class);
+        $encryptor = $objectManager->get(\Magento\Framework\Encryption\EncryptorInterface::class);
+        $encoder = $objectManager->get(\Magento\Framework\Json\EncoderInterface::class);
+        $indexerFactory = $objectManager->get(\Magento\Framework\Indexer\IndexerInterfaceFactory::class);
+        $resource = $objectManager->get(\Magento\Framework\App\ResourceConnection::class);
+
+        $indexers = $indexerConfig->getIndexers();
+        $checkedIndexers = 0;
+        $checkedTriggers = 0;
+        foreach ($indexers as $indexerId => $config) {
+            $stmt = $pdo->prepare(
+                'SELECT hash_config FROM ' . se_updater_table($prefix, 'indexer_state') . ' WHERE indexer_id = ?'
+            );
+            $stmt->execute([$indexerId]);
+            $hashConfig = $stmt->fetchColumn();
+            if ($hashConfig === false) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'indexer state is missing for ' . $indexerId,
+                ];
+            }
+
+            $expectedHashConfig = $encryptor->hash(
+                $encoder->encode($config),
+                \Magento\Framework\Encryption\Encryptor::HASH_VERSION_MD5
+            );
+            if ((string)$hashConfig !== (string)$expectedHashConfig) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'indexer hash_config differs for ' . $indexerId,
+                ];
+            }
+
+            $indexer = $indexerFactory->create()->load($indexerId);
+            $checkedIndexers++;
+            if (!$indexer->isScheduled()) {
+                continue;
+            }
+
+            $view = $indexer->getView();
+            $changelogTable = $resource->getTableName($view->getChangelog()->getName());
+            if (!se_updater_physical_table_exists($pdo, $changelogTable)) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'mview changelog table is missing: ' . $changelogTable,
+                ];
+            }
+
+            foreach ($view->getSubscriptions() as $subscriptionConfig) {
+                $subscription = $view->initSubscriptionInstance($subscriptionConfig);
+                if (!$subscription instanceof \Magento\Framework\Mview\View\SubscriptionTriggersInterface) {
+                    return [
+                        'action' => 'unknown',
+                        'predicate' => $predicate,
+                        'reason' => 'mview subscription cannot expose expected triggers for ' . $view->getId(),
+                    ];
+                }
+                $expectedTriggers = $subscription->create(false)->getTriggers();
+                foreach ($expectedTriggers as $trigger) {
+                    $stmt = $pdo->prepare(
+                        'SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS '
+                        . 'WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = ?'
+                    );
+                    $stmt->execute([$trigger->getName()]);
+                    $actualStatement = $stmt->fetchColumn();
+                    if ($actualStatement === false) {
+                        return [
+                            'action' => 'requires_native',
+                            'predicate' => $predicate,
+                            'reason' => 'mview trigger is missing: ' . $trigger->getName(),
+                        ];
+                    }
+
+                    foreach (se_updater_trigger_statements($trigger->getStatements()) as $expectedStatement) {
+                        if ($expectedStatement !== '' && !str_contains((string)$actualStatement, $expectedStatement)) {
+                            return [
+                                'action' => 'requires_native',
+                                'predicate' => $predicate,
+                                'reason' => 'mview trigger statement differs: ' . $trigger->getName(),
+                            ];
+                        }
+                    }
+                    $checkedTriggers++;
+                }
+            }
+        }
+
+        return [
+            'action' => 'predicate_skip',
+            'predicate' => $predicate,
+            'reason' => $checkedIndexers . ' indexer hashes and ' . $checkedTriggers . ' mview triggers already match native recurring setup',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'indexer predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
 function se_updater_sales_sequence_predicate(PDO $pdo, string $prefix, ?object $objectManager): array {
     $predicate = 'sales_sequence_default_metadata_exists';
     if ($objectManager === null) {
@@ -398,11 +561,7 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_Indexer' && $kind === 'schema') {
-        return [
-            'action' => 'requires_native',
-            'predicate' => 'indexer_state_and_mview_subscription_refresh_run_each_time',
-            'reason' => 'native handler validates indexer hashes and refreshes scheduled mview subscriptions',
-        ];
+        return se_updater_indexer_predicate($pdo, $prefix, $objectManager);
     }
 
     if ($module === 'Magento_Integration' && $kind === 'schema') {

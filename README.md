@@ -9,12 +9,14 @@ It does not reimplement Magento setup patches. It decides whether setup work is 
 Measured on this application:
 
 ```text
-native setup:upgrade through prime: 46.19s real
-no-op se-updater upgrade skip: 0.12s real
-wrapper total_ms for no-op skip: 122ms
-manifest_ms: 86ms
-db_probe_ms: 23ms
+native setup:upgrade default: 56.32s real
+current compliant se-updater status: NativeFallback / RecurringSetupPresent
+recurring setup handlers detected: 23
+manifest_ms: about 80-90ms
+db_probe_ms: about 22-23ms
 ```
+
+The output replay mechanism was verified before the recurring-safety gate: `--keep-generated` skip stdout can match seeded native stdout byte-for-byte, and default mode can match native output from `Updating modules:` onward with live cleanup messages. Those measurements are parity evidence, not a compliant skip path for this application while recurring setup handlers exist. Magento runs recurring setup handlers on every setup upgrade.
 
 ## Safety Model
 
@@ -25,7 +27,16 @@ db_probe_ms: 23ms
 
 If either check fails, it runs native Magento or reports that native Magento would run.
 
-Native Magento remains the only executor for real setup changes.
+Recurring setup handlers are handled by a separate Magento-aware recurring plan. If every enabled recurring handler is certified clean by a read-only predicate, a no-op skip may proceed while replaying native-compatible output. If any handler is dirty, unknown, or cannot be classified, `se-updater` reports `RecurringSetupPresent` and falls back to native Magento.
+
+On a proven skip, `se-updater upgrade` still preserves native command side effects for the selected generated-file mode:
+
+- It flushes config cache and cleans available Magento cache types.
+- Without `--keep-generated`, it cleans `generated/code`, `generated/metadata`, `pub/static`, and `var/view_preprocessed/pub/static`.
+- It streams successful native fallback output live while capturing it, then caches replay snapshots separately for default and `--keep-generated` modes.
+- It replaces the cleanup section with current cleanup messages for default mode.
+
+Native Magento remains the only executor for real setup changes. When native fallback runs, `se-updater` streams stdout/stderr live to the terminal while also capturing the same bytes for trusted output snapshots after success. Default `upgrade` stdout must remain native-compatible; recurring predicate-skip details are written to reports/history and shown only by diagnostic commands such as `--explain` or `recurring-plan`.
 
 ## What Is Tracked
 
@@ -93,17 +104,21 @@ cargo test
 
 ## Initial Prime
 
-Run native Magento once through `se-updater` to create trusted state:
+Run native Magento once through `se-updater` to create trusted state and cache the native output shape for the mode you will deploy.
+
+To replace native default `bin/magento setup:upgrade`, omit `--keep-generated`:
+
+```bash
+target/release/se-updater --root /var/www/application prime --explain
+```
+
+To replace `bin/magento setup:upgrade --keep-generated`, include `--keep-generated`:
 
 ```bash
 target/release/se-updater --root /var/www/application prime --keep-generated --explain
 ```
 
-For development builds:
-
-```bash
-target/debug/se-updater --root /var/www/application prime --keep-generated --explain
-```
+For development builds, use `target/debug/se-updater` with the same arguments.
 
 `prime` always forces native Magento. On success, it writes trusted state to:
 
@@ -120,22 +135,25 @@ var/se-updater/history.jsonl
 
 ## Deployment Command
 
-After prime, replace normal no-op deployment setup calls with:
+After prime, replace native default setup calls with:
+
+```bash
+target/release/se-updater --root /var/www/application upgrade
+```
+
+If your deployment currently uses native `--keep-generated`, keep that mode explicit:
 
 ```bash
 target/release/se-updater --root /var/www/application upgrade --keep-generated
 ```
 
-Development build equivalent:
-
-```bash
-target/debug/se-updater --root /var/www/application upgrade --keep-generated
-```
+Development build equivalent uses `target/debug/se-updater` with the same arguments.
 
 Behavior:
 
-- If setup inputs and DB state match, native Magento is skipped.
+- If setup inputs, DB state, and recurring setup constraints allow it, native Magento's heavy upgrade execution is skipped.
 - If setup inputs or DB state changed, native `bin/magento setup:upgrade` runs.
+- If cached native output for the requested generated-file mode is missing, native Magento runs once with live streamed output to refresh output-compatible state.
 - If the tool cannot prove safety, native Magento runs.
 
 ## Monitor Mode
@@ -143,7 +161,7 @@ Behavior:
 Use monitor mode when validating a rollout without enforcing skips:
 
 ```bash
-target/release/se-updater --root /var/www/application upgrade --monitor --keep-generated --explain
+target/release/se-updater --root /var/www/application upgrade --monitor --explain
 ```
 
 Monitor mode records what would have happened but does not skip native Magento.
@@ -153,7 +171,7 @@ Monitor mode records what would have happened but does not skip native Magento.
 Use dry-run to inspect decisions without running native Magento:
 
 ```bash
-target/release/se-updater --root /var/www/application upgrade --dry-run --keep-generated --explain
+target/release/se-updater --root /var/www/application upgrade --dry-run --explain
 ```
 
 ## Health Checks
@@ -170,10 +188,17 @@ Check current decision:
 target/release/se-updater --root /var/www/application status
 ```
 
-Explain manifest changes:
+Explain manifest and recurring-gate changes:
 
 ```bash
 target/release/se-updater --root /var/www/application explain
+```
+
+Inspect enabled recurring handlers and predicate classifications:
+
+```bash
+target/release/se-updater --root /var/www/application recurring-plan
+target/release/se-updater --root /var/www/application recurring-plan --json
 ```
 
 Show recent decisions:
@@ -187,19 +212,19 @@ target/release/se-updater --root /var/www/application history --limit 20
 To bypass `se-updater`, run native Magento directly:
 
 ```bash
-php bin/magento setup:upgrade --keep-generated
+php bin/magento setup:upgrade
 ```
 
 To force native Magento through `se-updater` and refresh state:
 
 ```bash
-target/release/se-updater --root /var/www/application upgrade --force-native --keep-generated --explain
+target/release/se-updater --root /var/www/application upgrade --force-native --explain
 ```
 
 To rebuild trusted state explicitly:
 
 ```bash
-target/release/se-updater --root /var/www/application prime --keep-generated --explain
+target/release/se-updater --root /var/www/application prime --explain
 ```
 
 ## Locking
@@ -219,6 +244,7 @@ Safe failure behavior is intentional:
 - Required input missing: native fallback.
 - DB probe failed: native fallback.
 - DB setup state changed: native fallback.
+- Recurring setup handlers dirty, unknown, or not certified clean: native fallback.
 - Unsupported extra native args: native fallback.
 
 The tool should only skip when it can prove both filesystem and DB setup state match.
@@ -229,10 +255,13 @@ Current completed verification:
 
 ```text
 cargo fmt -- --check: passed
-cargo test: 25 passed
+cargo test: 29 passed
 cargo build: passed
-doctor --require-state: ok
-status: Skip / ManifestMatch
+native fallback output: streamed live while captured for state cache
+status: NativeFallback / RecurringSetupPresent on this application while 10 recurring handlers remain unknown
+recurring setup handlers detected: 23; certified predicate-skips: 13
+--keep-generated output replay: byte-for-byte verified before recurring gate
+default output replay: byte-for-byte verified from `Updating modules:` onward before recurring gate
 ```
 
 Change-detection matrix covers:

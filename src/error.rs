@@ -21,8 +21,26 @@ pub enum Error {
     #[error("db probe failed with exit code {code:?}: {stderr}")]
     DbProbeExit { code: Option<i32>, stderr: String },
 
+    #[error("recurring setup probe failed to start php: {0}")]
+    RecurringProbeStart(std::io::Error),
+
+    #[error("recurring setup probe failed with exit code {code:?}: {stderr}")]
+    RecurringProbeExit { code: Option<i32>, stderr: String },
+
+    #[error("skip cache maintenance failed to start php: {0}")]
+    CacheMaintenanceStart(std::io::Error),
+
+    #[error("skip cache maintenance failed with exit code {code:?}: {stderr}")]
+    CacheMaintenanceExit { code: Option<i32>, stderr: String },
+
     #[error("native command failed to start: {0}")]
     NativeStart(std::io::Error),
+
+    #[error("native output stream failed: {0}")]
+    NativeStream(std::io::Error),
+
+    #[error("native output stream thread panicked")]
+    NativeStreamThread,
 
     #[error("native command failed with exit code {0}")]
     NativeExit(i32),

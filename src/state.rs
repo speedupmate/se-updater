@@ -1,6 +1,7 @@
 use crate::db::DbState;
 use crate::error::{IoContext, Result};
 use crate::manifest::Manifest;
+use crate::native::NativeOutput;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -8,7 +9,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const STATE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -18,9 +19,14 @@ pub struct State {
     pub last_success_manifest: Manifest,
     #[serde(default)]
     pub last_success_db_state: Option<DbState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_native_output: Option<NativeOutput>,
+    #[serde(default)]
+    pub last_success_native_outputs: Vec<NativeOutput>,
 }
 
 impl State {
+    #[cfg(test)]
     pub fn new(manifest: Manifest, db_state: Option<DbState>) -> Self {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
@@ -28,7 +34,57 @@ impl State {
             updated_at_unix: unix_now(),
             last_success_manifest: manifest,
             last_success_db_state: db_state,
+            last_success_native_output: None,
+            last_success_native_outputs: Vec::new(),
         }
+    }
+
+    pub fn new_with_native_output(
+        manifest: Manifest,
+        db_state: Option<DbState>,
+        native_output: NativeOutput,
+        previous_state: Option<&State>,
+    ) -> Self {
+        let mut outputs = previous_state
+            .map(Self::native_outputs_for_carry_forward)
+            .unwrap_or_default();
+        outputs.retain(|output| output.keep_generated != native_output.keep_generated);
+        outputs.push(native_output);
+        outputs.sort_by_key(|output| output.keep_generated);
+
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            updated_at_unix: unix_now(),
+            last_success_manifest: manifest,
+            last_success_db_state: db_state,
+            last_success_native_output: None,
+            last_success_native_outputs: outputs,
+        }
+    }
+
+    pub fn native_output_for(&self, keep_generated: bool) -> Option<&NativeOutput> {
+        self.last_success_native_outputs
+            .iter()
+            .find(|output| output.keep_generated == keep_generated)
+            .or_else(|| {
+                self.last_success_native_output
+                    .as_ref()
+                    .filter(|output| output.keep_generated == keep_generated)
+            })
+    }
+
+    fn native_outputs_for_carry_forward(state: &State) -> Vec<NativeOutput> {
+        let mut outputs = state.last_success_native_outputs.clone();
+        if let Some(legacy_output) = state.last_success_native_output.clone() {
+            if !outputs
+                .iter()
+                .any(|output| output.keep_generated == legacy_output.keep_generated)
+            {
+                outputs.push(legacy_output);
+            }
+        }
+        outputs
     }
 }
 

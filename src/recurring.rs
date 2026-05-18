@@ -405,6 +405,68 @@ function se_updater_indexer_predicate(PDO $pdo, string $prefix, ?object $objectM
     }
 }
 
+function se_updater_configurable_sample_data_predicate(?object $objectManager): array {
+    $predicate = 'all_indexers_valid_and_mview_backlog_empty';
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'Magento object manager unavailable for indexer state lookup',
+        ];
+    }
+
+    try {
+        $indexerCollectionFactory = $objectManager->get(\Magento\Indexer\Model\Indexer\CollectionFactory::class);
+        $checkedIndexers = 0;
+        $checkedViews = 0;
+        foreach ($indexerCollectionFactory->create()->getItems() as $indexer) {
+            $checkedIndexers++;
+            $status = (string)$indexer->getStatus();
+            if ($status !== \Magento\Framework\Indexer\StateInterface::STATUS_VALID) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'indexer is not valid: ' . $indexer->getId() . ' status=' . $status,
+                ];
+            }
+
+            if (!$indexer->isScheduled()) {
+                continue;
+            }
+            $view = $indexer->getView();
+            if (!$view->isIdle()) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'mview is not idle: ' . $view->getId(),
+                ];
+            }
+            $currentVersionId = $view->getChangelog()->getVersion();
+            $stateVersionId = (int)$view->getState()->getVersionId();
+            if ($stateVersionId < $currentVersionId) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'mview backlog exists for ' . $view->getId() . ': state=' . $stateVersionId . ' current=' . $currentVersionId,
+                ];
+            }
+            $checkedViews++;
+        }
+
+        return [
+            'action' => 'predicate_skip',
+            'predicate' => $predicate,
+            'reason' => $checkedIndexers . ' indexers are valid and ' . $checkedViews . ' scheduled mview views have no backlog',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'configurable sample data predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
 function se_updater_sales_sequence_predicate(PDO $pdo, string $prefix, ?object $objectManager): array {
     $predicate = 'sales_sequence_default_metadata_exists';
     if ($objectManager === null) {
@@ -585,11 +647,7 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_ConfigurableSampleData' && $kind === 'data') {
-        return [
-            'action' => 'requires_native',
-            'predicate' => 'sample_data_full_reindex_runs_each_time',
-            'reason' => 'native handler performs full reindex for all indexers',
-        ];
+        return se_updater_configurable_sample_data_predicate($objectManager);
     }
 
     if ($module === 'Adyen_Payment' && $kind === 'data') {

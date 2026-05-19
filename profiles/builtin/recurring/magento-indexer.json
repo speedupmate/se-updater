@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-indexer-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Indexer",
+      "kind": "schema",
+      "class_name": "Magento\\Indexer\\Setup\\Recurring",
+      "mode": "indexer_state_hashes_and_mview_triggers_match",
+      "reason": "indexer hashes and mview trigger statements already match native recurring setup"
+    }
+  ]
+}

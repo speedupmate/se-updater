@@ -219,6 +219,7 @@ impl RecurringProfileHandler {
                     group.validate(path)?;
                 }
             }
+            RecurringProfileMode::IndexerStateHashesAndMviewTriggersMatch => {}
             RecurringProfileMode::NoAmqpTopologyResources => {}
             RecurringProfileMode::NoConfigBasedIntegrations => {}
             RecurringProfileMode::NoRunningCronRows => {}

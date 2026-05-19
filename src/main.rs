@@ -421,6 +421,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 match run_skip_side_effects(&root, config.keep_generated) {
                     Ok(cleanup_output) => {
                         report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+                        report.skip_side_effect_strategy = cleanup_output.cache_strategy.clone();
                         if let (Some(current_db_state), Some(recurring_plan), Some(runtime_state)) = (
                             db_state.clone(),
                             report.recurring_plan.clone(),

@@ -5,7 +5,7 @@ use crate::recurring_runtime::RecurringRuntimeState;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
 
-pub const REPORT_SCHEMA_VERSION: u32 = 1;
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +55,7 @@ pub struct RunReport {
     pub recurring_plan: Option<RecurringPlan>,
     pub recurring_executor_error: Option<String>,
     pub recurring_executor_result: Option<RecurringExecutorResult>,
+    pub skip_side_effect_strategy: Option<String>,
     pub state_updated: bool,
     pub decision: Decision,
     pub metrics: RunMetrics,
@@ -94,6 +95,7 @@ impl RunReport {
             recurring_plan: None,
             recurring_executor_error: None,
             recurring_executor_result: None,
+            skip_side_effect_strategy: None,
             state_updated: false,
             decision,
             metrics,

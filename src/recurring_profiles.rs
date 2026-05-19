@@ -1,0 +1,435 @@
+use crate::error::{Error, IoContext, Result};
+use crate::recurring::{
+    build_recurring_plan_with_profile_payload, RecurringKind, RecurringPlan, RecurringProfileMode,
+    RecurringProfilePackage,
+};
+use crate::util::normalize_path;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const PROFILE_SCHEMA_VERSION: u32 = 1;
+const PROFILE_DIRS: &[&str] = &[
+    "rust/se-updater/profiles/recurring",
+    ".se-updater/recurring-profiles",
+];
+
+pub fn build_recurring_plan_with_profiles(root: &Path) -> Result<RecurringPlan> {
+    let profile_handlers = load_profile_payload_handlers(root)?;
+    let payload = if profile_handlers.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&profile_handlers)?)
+    };
+
+    build_recurring_plan_with_profile_payload(root, payload.as_deref())
+}
+
+fn load_profile_payload_handlers(root: &Path) -> Result<Vec<PlannerProfileHandler>> {
+    let profile_files = discover_profile_files(root)?;
+    if profile_files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let installed_packages = read_installed_packages(root)?;
+    let profiles = profile_files
+        .into_iter()
+        .map(|path| read_profile(&path).map(|profile| (path, profile)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut seen = BTreeSet::new();
+    let mut handlers = Vec::new();
+
+    for (path, profile) in profiles {
+        if !profile.package_matches(&installed_packages) {
+            continue;
+        }
+        for handler in &profile.handlers {
+            let key = handler.match_key();
+            if !seen.insert(key.clone()) {
+                return Err(Error::RecurringProfileInvalid {
+                    path: path.clone(),
+                    message: format!("multiple recurring profiles match {key}"),
+                });
+            }
+            handlers.push(handler.to_payload(&profile, &path));
+        }
+    }
+
+    Ok(handlers)
+}
+
+fn discover_profile_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for relative_dir in PROFILE_DIRS {
+        let dir = root.join(relative_dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).with_path(&dir)? {
+            let entry = entry.with_path(&dir)?;
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn read_profile(path: &Path) -> Result<RecurringProfileFile> {
+    let bytes = fs::read(path).with_path(path)?;
+    let profile = serde_json::from_slice::<RecurringProfileFile>(&bytes).map_err(|source| {
+        Error::RecurringProfileJson {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    profile.validate(path)?;
+    Ok(profile)
+}
+
+fn read_installed_packages(root: &Path) -> Result<BTreeMap<String, String>> {
+    let path = root.join("vendor/composer/installed.json");
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+
+    let bytes = fs::read(&path).with_path(&path)?;
+    let installed = serde_json::from_slice::<InstalledJson>(&bytes).map_err(|source| {
+        Error::RecurringProfileJson {
+            path: path.clone(),
+            source,
+        }
+    })?;
+
+    Ok(installed
+        .packages()
+        .into_iter()
+        .map(|package| (package.name, package.version))
+        .collect())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RecurringProfileFile {
+    schema_version: u32,
+    name: String,
+    #[serde(default)]
+    package: Option<RecurringProfilePackage>,
+    handlers: Vec<RecurringProfileHandler>,
+}
+
+impl RecurringProfileFile {
+    fn validate(&self, path: &Path) -> Result<()> {
+        if self.schema_version != PROFILE_SCHEMA_VERSION {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: format!(
+                    "unsupported profile schema_version {}; expected {}",
+                    self.schema_version, PROFILE_SCHEMA_VERSION
+                ),
+            });
+        }
+        if self.name.trim().is_empty() {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: "profile name must not be empty".to_string(),
+            });
+        }
+        if self.handlers.is_empty() {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: "profile must declare at least one handler".to_string(),
+            });
+        }
+        for handler in &self.handlers {
+            handler.validate(path)?;
+        }
+        Ok(())
+    }
+
+    fn package_matches(&self, installed_packages: &BTreeMap<String, String>) -> bool {
+        let Some(package) = &self.package else {
+            return true;
+        };
+        installed_packages
+            .get(&package.name)
+            .is_some_and(|installed| installed == &package.version)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RecurringProfileHandler {
+    module: String,
+    kind: RecurringKind,
+    class_name: String,
+    mode: RecurringProfileMode,
+    #[serde(default)]
+    fallback_mode: Option<RecurringProfileMode>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    config_fanout_equals: Option<ConfigFanoutPredicate>,
+}
+
+impl RecurringProfileHandler {
+    fn validate(&self, path: &Path) -> Result<()> {
+        match self.mode {
+            RecurringProfileMode::BridgeExecute => {}
+            RecurringProfileMode::ConfigFanoutEquals => {
+                let Some(predicate) = &self.config_fanout_equals else {
+                    return Err(Error::RecurringProfileInvalid {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "config_fanout_equals handler {} must declare config_fanout_equals",
+                            self.class_name
+                        ),
+                    });
+                };
+                predicate.validate(path)?;
+            }
+        }
+
+        if let Some(fallback_mode) = self.fallback_mode {
+            if fallback_mode != RecurringProfileMode::BridgeExecute {
+                return Err(Error::RecurringProfileInvalid {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "unsupported fallback_mode {:?} for {}",
+                        fallback_mode, self.class_name
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn match_key(&self) -> String {
+        format!("{}|{:?}|{}", self.module, self.kind, self.class_name)
+    }
+
+    fn to_payload(&self, profile: &RecurringProfileFile, path: &Path) -> PlannerProfileHandler {
+        PlannerProfileHandler {
+            module: self.module.clone(),
+            kind: self.kind,
+            class_name: self.class_name.clone(),
+            mode: self.mode,
+            fallback_mode: self.fallback_mode,
+            reason: self.reason.clone(),
+            config_fanout_equals: self.config_fanout_equals.clone(),
+            profile: PlannerProfileMetadata {
+                name: profile.name.clone(),
+                path: normalize_path(path),
+                mode: self.mode,
+                package: profile.package.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ConfigFanoutPredicate {
+    source_path: String,
+    target_template: String,
+    method_source: ConfigFanoutMethodSource,
+    method_prefix: String,
+    #[serde(default)]
+    excluded_methods: Vec<String>,
+    #[serde(default = "default_source_scope")]
+    source_scope: String,
+    #[serde(default)]
+    source_scope_id: Option<i64>,
+    #[serde(default = "default_target_scope")]
+    target_scope: String,
+    #[serde(default)]
+    target_scope_id: i64,
+}
+
+impl ConfigFanoutPredicate {
+    fn validate(&self, path: &Path) -> Result<()> {
+        if self.source_path.trim().is_empty() {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: "config_fanout_equals source_path must not be empty".to_string(),
+            });
+        }
+        if !self.target_template.contains("{method}") {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: "config_fanout_equals target_template must contain {method}".to_string(),
+            });
+        }
+        if self.method_prefix.trim().is_empty() {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: "config_fanout_equals method_prefix must not be empty".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigFanoutMethodSource {
+    MagentoPaymentMethods,
+}
+
+fn default_source_scope() -> String {
+    "store".to_string()
+}
+
+fn default_target_scope() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlannerProfileHandler {
+    module: String,
+    kind: RecurringKind,
+    class_name: String,
+    mode: RecurringProfileMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback_mode: Option<RecurringProfileMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_fanout_equals: Option<ConfigFanoutPredicate>,
+    profile: PlannerProfileMetadata,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlannerProfileMetadata {
+    name: String,
+    path: String,
+    mode: RecurringProfileMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<RecurringProfilePackage>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum InstalledJson {
+    Composer2 { packages: Vec<InstalledPackage> },
+    Composer1(Vec<InstalledPackage>),
+}
+
+impl InstalledJson {
+    fn packages(self) -> Vec<InstalledPackage> {
+        match self {
+            InstalledJson::Composer2 { packages } => packages,
+            InstalledJson::Composer1(packages) => packages,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct InstalledPackage {
+    name: String,
+    version: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_payload_includes_matching_package_handler() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_installed_json(temp.path(), "adyen/module-payment", "10.10.1");
+        write_profile(temp.path(), config_fanout_profile());
+
+        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0].module, "Adyen_Payment");
+        assert_eq!(handlers[0].mode, RecurringProfileMode::ConfigFanoutEquals);
+        assert_eq!(
+            handlers[0].fallback_mode,
+            Some(RecurringProfileMode::BridgeExecute)
+        );
+        assert_eq!(handlers[0].profile.name, "adyen-payment-10.10.1");
+    }
+
+    #[test]
+    fn version_mismatch_excludes_profile_handler() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_installed_json(temp.path(), "adyen/module-payment", "10.10.2");
+        write_profile(temp.path(), config_fanout_profile());
+
+        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+
+        assert!(handlers.is_empty());
+    }
+
+    #[test]
+    fn invalid_config_fanout_profile_is_rejected() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_installed_json(temp.path(), "adyen/module-payment", "10.10.1");
+        write_profile(
+            temp.path(),
+            r#"{
+              "schema_version": 1,
+              "name": "bad-profile",
+              "handlers": [{
+                "module": "Adyen_Payment",
+                "kind": "data",
+                "class_name": "Adyen\\Payment\\Setup\\RecurringData",
+                "mode": "config_fanout_equals"
+              }]
+            }"#,
+        );
+
+        let error = load_profile_payload_handlers(temp.path()).expect_err("invalid profile");
+
+        assert!(error
+            .to_string()
+            .contains("must declare config_fanout_equals"));
+    }
+
+    fn config_fanout_profile() -> &'static str {
+        r#"{
+          "schema_version": 1,
+          "name": "adyen-payment-10.10.1",
+          "package": {"name": "adyen/module-payment", "version": "10.10.1"},
+          "handlers": [{
+            "module": "Adyen_Payment",
+            "kind": "data",
+            "class_name": "Adyen\\Payment\\Setup\\RecurringData",
+            "mode": "config_fanout_equals",
+            "fallback_mode": "bridge_execute",
+            "config_fanout_equals": {
+              "source_path": "payment/adyen_abstract/payment_methods_active",
+              "target_template": "payment/{method}/active",
+              "method_source": "magento_payment_methods",
+              "method_prefix": "adyen_",
+              "excluded_methods": ["adyen_pay_by_link", "adyen_pos_cloud", "adyen_moto"],
+              "source_scope": "store",
+              "source_scope_id": null,
+              "target_scope": "default",
+              "target_scope_id": 0
+            }
+          }]
+        }"#
+    }
+
+    fn write_installed_json(root: &Path, name: &str, version: &str) {
+        let dir = root.join("vendor/composer");
+        fs::create_dir_all(&dir).expect("create composer dir");
+        fs::write(
+            dir.join("installed.json"),
+            format!(r#"{{"packages":[{{"name":"{name}","version":"{version}"}}]}}"#),
+        )
+        .expect("write installed json");
+    }
+
+    fn write_profile(root: &Path, contents: &str) {
+        let dir = root.join("rust/se-updater/profiles/recurring");
+        fs::create_dir_all(&dir).expect("create profile dir");
+        fs::write(dir.join("profile.json"), contents).expect("write profile");
+    }
+}

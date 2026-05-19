@@ -406,7 +406,7 @@ function se_updater_indexer_predicate(PDO $pdo, string $prefix, ?object $objectM
 }
 
 function se_updater_configurable_sample_data_predicate(?object $objectManager): array {
-    $predicate = 'all_indexers_valid_and_mview_backlog_empty';
+    $predicate = 'indexers_clean_or_stale_working_and_mview_backlog_empty';
     if ($objectManager === null) {
         return [
             'action' => 'unknown',
@@ -419,20 +419,35 @@ function se_updater_configurable_sample_data_predicate(?object $objectManager): 
         $indexerCollectionFactory = $objectManager->get(\Magento\Indexer\Model\Indexer\CollectionFactory::class);
         $checkedIndexers = 0;
         $checkedViews = 0;
+        $staleWorkingIndexers = [];
+        $now = time();
         foreach ($indexerCollectionFactory->create()->getItems() as $indexer) {
             $checkedIndexers++;
             $status = (string)$indexer->getStatus();
-            if ($status !== \Magento\Framework\Indexer\StateInterface::STATUS_VALID) {
+            $indexerId = (string)$indexer->getId();
+            $isScheduled = (bool)$indexer->isScheduled();
+
+            if ($status !== \Magento\Framework\Indexer\StateInterface::STATUS_VALID
+                && $status !== \Magento\Framework\Indexer\StateInterface::STATUS_WORKING
+            ) {
                 return [
                     'action' => 'requires_native',
                     'predicate' => $predicate,
-                    'reason' => 'indexer is not valid: ' . $indexer->getId() . ' status=' . $status,
+                    'reason' => 'indexer is not clean: ' . $indexerId . ' status=' . $status,
                 ];
             }
 
-            if (!$indexer->isScheduled()) {
+            if (!$isScheduled) {
+                if ($status === \Magento\Framework\Indexer\StateInterface::STATUS_WORKING) {
+                    return [
+                        'action' => 'requires_native',
+                        'predicate' => $predicate,
+                        'reason' => 'non-scheduled indexer is working: ' . $indexerId,
+                    ];
+                }
                 continue;
             }
+
             $view = $indexer->getView();
             if (!$view->isIdle()) {
                 return [
@@ -451,12 +466,38 @@ function se_updater_configurable_sample_data_predicate(?object $objectManager): 
                 ];
             }
             $checkedViews++;
+
+            if ($status === \Magento\Framework\Indexer\StateInterface::STATUS_WORKING) {
+                $updated = strtotime((string)$indexer->getState()->getUpdated());
+                if ($updated === false) {
+                    return [
+                        'action' => 'requires_native',
+                        'predicate' => $predicate,
+                        'reason' => 'working indexer has unreadable updated timestamp: ' . $indexerId,
+                    ];
+                }
+                $ageSeconds = $now - $updated;
+                if ($ageSeconds < 300) {
+                    return [
+                        'action' => 'requires_native',
+                        'predicate' => $predicate,
+                        'reason' => 'working indexer is recent: ' . $indexerId . ' age_seconds=' . $ageSeconds,
+                    ];
+                }
+                $staleWorkingIndexers[] = $indexerId;
+            }
         }
+
+        $reason = $checkedIndexers . ' indexers are valid';
+        if (!empty($staleWorkingIndexers)) {
+            $reason = $checkedIndexers . ' indexers are valid or stale-working (' . implode(', ', $staleWorkingIndexers) . ')';
+        }
+        $reason .= ' and ' . $checkedViews . ' scheduled mview views have no backlog';
 
         return [
             'action' => 'predicate_skip',
             'predicate' => $predicate,
-            'reason' => $checkedIndexers . ' indexers are valid and ' . $checkedViews . ' scheduled mview views have no backlog',
+            'reason' => $reason,
         ];
     } catch (Throwable $e) {
         return [
@@ -536,8 +577,12 @@ function se_updater_sales_sequence_predicate(PDO $pdo, string $prefix, ?object $
     }
 }
 
-function se_updater_handler(string $module, string $kind, string $className, string $path, array $classification): array {
-    return [
+function se_updater_elapsed_ms(float $start): int {
+    return (int)round((microtime(true) - $start) * 1000);
+}
+
+function se_updater_handler(string $module, string $kind, string $className, string $path, array $classification, int $classificationElapsedMs): array {
+    $handler = [
         'module' => $module,
         'kind' => $kind,
         'class_name' => $className,
@@ -545,6 +590,211 @@ function se_updater_handler(string $module, string $kind, string $className, str
         'action' => $classification['action'],
         'predicate' => $classification['predicate'] ?? null,
         'reason' => $classification['reason'],
+        'classification_elapsed_ms' => $classificationElapsedMs,
+    ];
+    if (isset($classification['profile']) && is_array($classification['profile'])) {
+        $handler['profile'] = $classification['profile'];
+    }
+    return $handler;
+}
+
+function se_updater_profile_key(string $module, string $kind, string $className): string {
+    return $module . '|' . $kind . '|' . $className;
+}
+
+function se_updater_profile_handlers(): array {
+    $payload = getenv('SE_UPDATER_RECURRING_PROFILE_HANDLERS') ?: '';
+    if ($payload === '') {
+        return [];
+    }
+    $decoded = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+    if (!is_array($decoded)) {
+        se_updater_fail('recurring profile handler payload must decode to an array', 18);
+    }
+
+    $handlers = [];
+    foreach ($decoded as $profileHandler) {
+        if (!is_array($profileHandler)) {
+            se_updater_fail('recurring profile handler entry must be an object', 19);
+        }
+        $module = (string)($profileHandler['module'] ?? '');
+        $kind = (string)($profileHandler['kind'] ?? '');
+        $className = (string)($profileHandler['class_name'] ?? '');
+        if ($module === '' || ($kind !== 'schema' && $kind !== 'data') || $className === '') {
+            se_updater_fail('invalid recurring profile handler match fields', 20);
+        }
+        $handlers[se_updater_profile_key($module, $kind, $className)] = $profileHandler;
+    }
+    return $handlers;
+}
+
+function se_updater_profile_metadata(array $profileHandler, string $mode): array {
+    $profile = $profileHandler['profile'] ?? [];
+    if (!is_array($profile)) {
+        $profile = [];
+    }
+    $profile['mode'] = $mode;
+    return $profile;
+}
+
+function se_updater_profile_bridge_classification(array $profileHandler): array {
+    $profile = $profileHandler['profile'] ?? [];
+    $profileName = is_array($profile) ? (string)($profile['name'] ?? 'unknown') : 'unknown';
+    return [
+        'action' => 'requires_native',
+        'predicate' => 'third_party_profile_bridge_execute',
+        'reason' => (string)($profileHandler['reason'] ?? ('third-party recurring profile ' . $profileName . ' permits Magento bridge execution')),
+        'profile' => se_updater_profile_metadata($profileHandler, 'bridge_execute'),
+    ];
+}
+
+function se_updater_profile_dirty_classification(array $profileHandler, string $predicate, string $reason): array {
+    if (($profileHandler['fallback_mode'] ?? null) === 'bridge_execute') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => 'profile predicate did not prove clean: ' . $reason . '; bridge execution permitted',
+            'profile' => se_updater_profile_metadata($profileHandler, 'bridge_execute'),
+        ];
+    }
+    return [
+        'action' => 'unknown',
+        'predicate' => $predicate,
+        'reason' => 'profile predicate did not prove clean: ' . $reason,
+        'profile' => se_updater_profile_metadata($profileHandler, (string)($profileHandler['mode'] ?? 'unknown')),
+    ];
+}
+
+function se_updater_profile_config_fanout_classification(?object $objectManager, array $profileHandler): array {
+    $predicateName = 'third_party_profile_config_fanout_equals';
+    $predicate = $profileHandler['config_fanout_equals'] ?? null;
+    if (!is_array($predicate)) {
+        return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'profile config fanout predicate is missing');
+    }
+    if ($objectManager === null) {
+        return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'Magento object manager unavailable');
+    }
+
+    try {
+        $sourcePath = (string)($predicate['source_path'] ?? '');
+        $targetTemplate = (string)($predicate['target_template'] ?? '');
+        $methodSource = (string)($predicate['method_source'] ?? '');
+        $methodPrefix = (string)($predicate['method_prefix'] ?? '');
+        $excludedMethods = $predicate['excluded_methods'] ?? [];
+        $sourceScope = (string)($predicate['source_scope'] ?? 'store');
+        $sourceScopeId = $predicate['source_scope_id'] ?? null;
+        $targetScope = (string)($predicate['target_scope'] ?? 'default');
+        $targetScopeId = (int)($predicate['target_scope_id'] ?? 0);
+
+        if ($sourcePath === '' || $targetTemplate === '' || strpos($targetTemplate, '{method}') === false) {
+            return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'invalid config fanout paths');
+        }
+        if ($methodSource !== 'magento_payment_methods') {
+            return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'unsupported config fanout method source: ' . $methodSource);
+        }
+        if (!is_array($excludedMethods)) {
+            return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'excluded_methods must be an array');
+        }
+
+        $scopeConfig = $objectManager->get(\Magento\Framework\App\Config\ScopeConfigInterface::class);
+        $paymentHelper = $objectManager->get(\Magento\Payment\Helper\Data::class);
+        $resource = $objectManager->get(\Magento\Framework\App\ResourceConnection::class);
+        $connection = $resource->getConnection();
+        $table = $resource->getTableName('core_config_data');
+
+        $sourceValue = $scopeConfig->getValue($sourcePath, $sourceScope, $sourceScopeId);
+        $expectedValue = ((string)$sourceValue === '1') ? '1' : '0';
+
+        $rawMethods = $paymentHelper->getPaymentMethodList();
+        if (!is_array($rawMethods)) {
+            return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'payment method list did not return an array');
+        }
+        $methods = [];
+        foreach ($rawMethods as $code => $_title) {
+            $code = (string)$code;
+            if ($methodPrefix !== '' && strpos($code, $methodPrefix) !== 0) {
+                continue;
+            }
+            if (in_array($code, $excludedMethods, true)) {
+                continue;
+            }
+            $methods[] = $code;
+        }
+        sort($methods);
+
+        $missing = [];
+        $different = [];
+        foreach ($methods as $method) {
+            $targetPath = str_replace('{method}', $method, $targetTemplate);
+            $select = $connection->select()
+                ->from($table, ['value'])
+                ->where('scope = ?', $targetScope)
+                ->where('scope_id = ?', $targetScopeId)
+                ->where('path = ?', $targetPath)
+                ->limit(1);
+            $value = $connection->fetchOne($select);
+            if ($value === false) {
+                $missing[] = $targetPath;
+                continue;
+            }
+            if ((string)$value !== $expectedValue) {
+                $different[] = $targetPath . '=' . (string)$value;
+            }
+        }
+
+        if (empty($missing) && empty($different)) {
+            return [
+                'action' => 'predicate_skip',
+                'predicate' => $predicateName,
+                'reason' => count($methods) . ' config fanout rows already equal ' . $expectedValue,
+                'profile' => se_updater_profile_metadata($profileHandler, 'config_fanout_equals'),
+            ];
+        }
+
+        $parts = [];
+        if (!empty($missing)) {
+            $parts[] = count($missing) . ' missing target config rows';
+        }
+        if (!empty($different)) {
+            $parts[] = count($different) . ' target config rows differ from ' . $expectedValue;
+        }
+        return se_updater_profile_dirty_classification($profileHandler, $predicateName, implode('; ', $parts));
+    } catch (Throwable $e) {
+        return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'config fanout predicate failed: ' . $e->getMessage());
+    }
+}
+
+function se_updater_apply_profile_classification(
+    string $module,
+    string $kind,
+    string $className,
+    array $classification,
+    ?object $objectManager,
+    array $profileHandlers
+): array {
+    if (($classification['action'] ?? '') !== 'unknown') {
+        return $classification;
+    }
+
+    $key = se_updater_profile_key($module, $kind, $className);
+    if (!isset($profileHandlers[$key])) {
+        return $classification;
+    }
+
+    $profileHandler = $profileHandlers[$key];
+    $mode = (string)($profileHandler['mode'] ?? '');
+    if ($mode === 'bridge_execute') {
+        return se_updater_profile_bridge_classification($profileHandler);
+    }
+    if ($mode === 'config_fanout_equals') {
+        return se_updater_profile_config_fanout_classification($objectManager, $profileHandler);
+    }
+
+    return [
+        'action' => 'unknown',
+        'predicate' => null,
+        'reason' => 'unsupported recurring profile mode: ' . $mode,
+        'profile' => se_updater_profile_metadata($profileHandler, $mode),
     ];
 }
 
@@ -648,14 +898,6 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
 
     if ($module === 'Magento_ConfigurableSampleData' && $kind === 'data') {
         return se_updater_configurable_sample_data_predicate($objectManager);
-    }
-
-    if ($module === 'Adyen_Payment' && $kind === 'data') {
-        return [
-            'action' => 'requires_native',
-            'predicate' => 'adyen_payment_method_activation_writes_config_each_time',
-            'reason' => 'native handler saves Adyen payment method active flags through config writer',
-        ];
     }
 
     if ($module === 'Magento_Customer' && $kind === 'data') {
@@ -887,6 +1129,7 @@ foreach (($config['modules'] ?? []) as $module => $enabled) {
     }
 }
 
+$profileHandlers = se_updater_profile_handlers();
 $handlers = [];
 foreach ($enabledModules as $module) {
     $path = $paths[$module] ?? null;
@@ -896,22 +1139,48 @@ foreach ($enabledModules as $module) {
     $baseClass = str_replace('_', '\\', $module) . '\\Setup';
     $schemaPath = $path . DIRECTORY_SEPARATOR . 'Setup' . DIRECTORY_SEPARATOR . 'Recurring.php';
     if (is_file($schemaPath)) {
+        $className = $baseClass . '\\Recurring';
+        $classificationStart = microtime(true);
+        $classification = se_updater_classify($module, 'schema', $pdo, $prefix, $objectManager);
+        $classification = se_updater_apply_profile_classification(
+            $module,
+            'schema',
+            $className,
+            $classification,
+            $objectManager,
+            $profileHandlers
+        );
+        $classificationElapsedMs = se_updater_elapsed_ms($classificationStart);
         $handlers[] = se_updater_handler(
             $module,
             'schema',
-            $baseClass . '\\Recurring',
+            $className,
             $schemaPath,
-            se_updater_classify($module, 'schema', $pdo, $prefix, $objectManager)
+            $classification,
+            $classificationElapsedMs
         );
     }
     $dataPath = $path . DIRECTORY_SEPARATOR . 'Setup' . DIRECTORY_SEPARATOR . 'RecurringData.php';
     if (is_file($dataPath)) {
+        $className = $baseClass . '\\RecurringData';
+        $classificationStart = microtime(true);
+        $classification = se_updater_classify($module, 'data', $pdo, $prefix, $objectManager);
+        $classification = se_updater_apply_profile_classification(
+            $module,
+            'data',
+            $className,
+            $classification,
+            $objectManager,
+            $profileHandlers
+        );
+        $classificationElapsedMs = se_updater_elapsed_ms($classificationStart);
         $handlers[] = se_updater_handler(
             $module,
             'data',
-            $baseClass . '\\RecurringData',
+            $className,
             $dataPath,
-            se_updater_classify($module, 'data', $pdo, $prefix, $objectManager)
+            $classification,
+            $classificationElapsedMs
         );
     }
 }
@@ -943,6 +1212,32 @@ pub struct RecurringHandler {
     pub action: RecurringAction,
     pub predicate: Option<String>,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification_elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<RecurringHandlerProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecurringHandlerProfile {
+    pub name: String,
+    pub path: String,
+    pub mode: RecurringProfileMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<RecurringProfilePackage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecurringProfilePackage {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecurringProfileMode {
+    BridgeExecute,
+    ConfigFanoutEquals,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -991,16 +1286,23 @@ impl RecurringPlan {
     }
 }
 
-pub fn build_recurring_plan(root: &Path) -> Result<RecurringPlan> {
-    let output = Command::new("php")
+pub fn build_recurring_plan_with_profile_payload(
+    root: &Path,
+    profile_payload: Option<&str>,
+) -> Result<RecurringPlan> {
+    let mut command = Command::new("php");
+    command
         .arg("-d")
         .arg("display_errors=stderr")
         .arg("-r")
         .arg(RECURRING_PLAN_PHP)
         .current_dir(root)
-        .env("SE_UPDATER_ROOT", root)
-        .output()
-        .map_err(Error::RecurringProbeStart)?;
+        .env("SE_UPDATER_ROOT", root);
+    if let Some(profile_payload) = profile_payload {
+        command.env("SE_UPDATER_RECURRING_PROFILE_HANDLERS", profile_payload);
+    }
+
+    let output = command.output().map_err(Error::RecurringProbeStart)?;
 
     if !output.status.success() {
         return Err(Error::RecurringProbeExit {
@@ -1014,12 +1316,24 @@ pub fn build_recurring_plan(root: &Path) -> Result<RecurringPlan> {
 }
 
 fn build_plan(raw: RawRecurringPlan) -> RecurringPlan {
+    let summary = summarize_handlers(&raw.handlers);
+
+    RecurringPlan {
+        schema_version: RECURRING_PLAN_SCHEMA_VERSION.max(raw.schema_version),
+        captured_at_unix: unix_now(),
+        enabled_modules: raw.enabled_modules,
+        handlers: raw.handlers,
+        summary,
+    }
+}
+
+fn summarize_handlers(handlers: &[RecurringHandler]) -> RecurringSummary {
     let mut summary = RecurringSummary {
-        handlers: raw.handlers.len(),
+        handlers: handlers.len(),
         ..RecurringSummary::default()
     };
 
-    for handler in &raw.handlers {
+    for handler in handlers {
         match handler.kind {
             RecurringKind::Schema => summary.schema_handlers += 1,
             RecurringKind::Data => summary.data_handlers += 1,
@@ -1031,13 +1345,7 @@ fn build_plan(raw: RawRecurringPlan) -> RecurringPlan {
         }
     }
 
-    RecurringPlan {
-        schema_version: RECURRING_PLAN_SCHEMA_VERSION.max(raw.schema_version),
-        captured_at_unix: unix_now(),
-        enabled_modules: raw.enabled_modules,
-        handlers: raw.handlers,
-        summary,
-    }
+    summary
 }
 
 #[cfg(test)]
@@ -1086,6 +1394,8 @@ mod tests {
             action,
             predicate: None,
             reason: "test".to_string(),
+            classification_elapsed_ms: None,
+            profile: None,
         }
     }
 }

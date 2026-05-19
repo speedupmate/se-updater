@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "name": "adyen-payment-10.10.1",
+  "package": {
+    "name": "adyen/module-payment",
+    "version": "10.10.1"
+  },
+  "handlers": [
+    {
+      "module": "Adyen_Payment",
+      "kind": "data",
+      "class_name": "Adyen\\Payment\\Setup\\RecurringData",
+      "mode": "config_fanout_equals",
+      "fallback_mode": "bridge_execute",
+      "config_fanout_equals": {
+        "source_path": "payment/adyen_abstract/payment_methods_active",
+        "target_template": "payment/{method}/active",
+        "method_source": "magento_payment_methods",
+        "method_prefix": "adyen_",
+        "excluded_methods": [
+          "adyen_pay_by_link",
+          "adyen_pos_cloud",
+          "adyen_moto"
+        ],
+        "source_scope": "store",
+        "source_scope_id": null,
+        "target_scope": "default",
+        "target_scope_id": 0
+      }
+    }
+  ]
+}

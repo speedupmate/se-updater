@@ -937,6 +937,104 @@ function se_updater_profile_config_fanout_classification(?object $objectManager,
     }
 }
 
+
+function se_updater_customer_grid_predicate(PDO $pdo, string $prefix): array {
+    if (!se_updater_table_exists($pdo, $prefix, 'customer_grid_flat')) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
+            'reason' => 'customer_grid_flat table is missing',
+        ];
+    }
+    if (!se_updater_table_exists($pdo, $prefix, 'indexer_state')) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
+            'reason' => 'indexer_state table is missing',
+        ];
+    }
+    $stmt = $pdo->prepare('SELECT status FROM ' . se_updater_table($prefix, 'indexer_state') . ' WHERE indexer_id = ?');
+    $stmt->execute(['customer_grid']);
+    $status = $stmt->fetchColumn();
+    if ($status === false) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
+            'reason' => 'customer_grid indexer state is missing',
+        ];
+    }
+    if ((string)$status === 'invalid') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
+            'reason' => 'customer_grid indexer is invalid',
+        ];
+    }
+    return [
+        'action' => 'predicate_skip',
+        'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
+        'reason' => 'customer_grid_flat exists and customer_grid indexer is not invalid',
+    ];
+}
+
+function se_updater_no_running_cron_rows_predicate(PDO $pdo, string $prefix): array {
+    if (!se_updater_table_exists($pdo, $prefix, 'cron_schedule')) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'no_running_cron_rows',
+            'reason' => 'cron_schedule table is missing',
+        ];
+    }
+    $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . se_updater_table($prefix, 'cron_schedule') . ' WHERE status = ?');
+    $stmt->execute(['running']);
+    $running = (int)$stmt->fetchColumn();
+    if ($running > 0) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'no_running_cron_rows',
+            'reason' => $running . ' running cron rows would be marked error by native recurring setup',
+        ];
+    }
+    return [
+        'action' => 'predicate_skip',
+        'predicate' => 'no_running_cron_rows',
+        'reason' => 'no running cron rows require upgrade termination cleanup',
+    ];
+}
+
+function se_updater_services_id_cloud_config_predicate(?object $objectManager): array {
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => 'services_id_cloud_config_empty',
+            'reason' => 'Magento object manager unavailable for services config lookup',
+        ];
+    }
+    try {
+        $servicesConfig = $objectManager->get(\Magento\ServicesId\Model\ServicesConfigInterface::class);
+        $environmentId = (string)$servicesConfig->getEnvironmentId();
+        $cloudId = (string)$servicesConfig->getCloudId();
+        if ($environmentId === '' || $cloudId === '') {
+            return [
+                'action' => 'predicate_skip',
+                'predicate' => 'services_id_cloud_config_empty',
+                'reason' => 'environment id or cloud id is empty, so native handler would not call registry',
+            ];
+        }
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'services_id_cloud_config_empty',
+            'reason' => 'environment id and cloud id are configured, registry update may be required',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => 'services_id_cloud_config_empty',
+            'reason' => 'services config predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
 function se_updater_apply_profile_classification(
     string $module,
     string $kind,
@@ -964,6 +1062,21 @@ function se_updater_apply_profile_classification(
     }
     if ($mode === 'config_fanout_equals') {
         return se_updater_profile_config_fanout_classification($objectManager, $profileHandler);
+    }
+    if ($mode === 'customer_grid_flat_current') {
+        $classification = se_updater_customer_grid_predicate($pdo, $prefix);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'no_running_cron_rows') {
+        $classification = se_updater_no_running_cron_rows_predicate($pdo, $prefix);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'services_id_cloud_config_empty') {
+        $classification = se_updater_services_id_cloud_config_predicate($objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
     }
     if ($mode === 'theme_registered_and_design_grid_current') {
         $classification = se_updater_theme_predicate($pdo, $prefix, $root);
@@ -1090,66 +1203,18 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_Customer' && $kind === 'data') {
-        if (!se_updater_table_exists($pdo, $prefix, 'customer_grid_flat')) {
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
-                'reason' => 'customer_grid_flat table is missing',
-            ];
-        }
-        if (!se_updater_table_exists($pdo, $prefix, 'indexer_state')) {
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
-                'reason' => 'indexer_state table is missing',
-            ];
-        }
-        $stmt = $pdo->prepare('SELECT status FROM ' . se_updater_table($prefix, 'indexer_state') . ' WHERE indexer_id = ?');
-        $stmt->execute(['customer_grid']);
-        $status = $stmt->fetchColumn();
-        if ($status === false) {
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
-                'reason' => 'customer_grid indexer state is missing',
-            ];
-        }
-        if ((string)$status === 'invalid') {
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
-                'reason' => 'customer_grid indexer is invalid',
-            ];
-        }
         return [
-            'action' => 'predicate_skip',
-            'predicate' => 'customer_grid_flat_exists_and_customer_grid_not_invalid',
-            'reason' => 'customer_grid_flat exists and customer_grid indexer is not invalid',
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_Customer data recurring requires a built-in profile contract',
         ];
     }
 
     if ($module === 'Magento_Cron' && $kind === 'schema') {
-        if (!se_updater_table_exists($pdo, $prefix, 'cron_schedule')) {
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'no_running_cron_rows',
-                'reason' => 'cron_schedule table is missing',
-            ];
-        }
-        $stmt = $pdo->prepare('SELECT COUNT(*) FROM ' . se_updater_table($prefix, 'cron_schedule') . ' WHERE status = ?');
-        $stmt->execute(['running']);
-        $running = (int)$stmt->fetchColumn();
-        if ($running > 0) {
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'no_running_cron_rows',
-                'reason' => $running . ' running cron rows would be marked error by native recurring setup',
-            ];
-        }
         return [
-            'action' => 'predicate_skip',
-            'predicate' => 'no_running_cron_rows',
-            'reason' => 'no running cron rows require upgrade termination cleanup',
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_Cron schema recurring requires a built-in profile contract',
         ];
     }
 
@@ -1199,36 +1264,11 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_ServicesId' && $kind === 'data') {
-        if ($objectManager === null) {
-            return [
-                'action' => 'unknown',
-                'predicate' => 'services_id_cloud_config_empty',
-                'reason' => 'Magento object manager unavailable for services config lookup',
-            ];
-        }
-        try {
-            $servicesConfig = $objectManager->get(\Magento\ServicesId\Model\ServicesConfigInterface::class);
-            $environmentId = (string)$servicesConfig->getEnvironmentId();
-            $cloudId = (string)$servicesConfig->getCloudId();
-            if ($environmentId === '' || $cloudId === '') {
-                return [
-                    'action' => 'predicate_skip',
-                    'predicate' => 'services_id_cloud_config_empty',
-                    'reason' => 'environment id or cloud id is empty, so native handler would not call registry',
-                ];
-            }
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'services_id_cloud_config_empty',
-                'reason' => 'environment id and cloud id are configured, registry update may be required',
-            ];
-        } catch (Throwable $e) {
-            return [
-                'action' => 'unknown',
-                'predicate' => 'services_id_cloud_config_empty',
-                'reason' => 'services config predicate failed: ' . $e->getMessage(),
-            ];
-        }
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_ServicesId data recurring requires a built-in profile contract',
+        ];
     }
 
     return [
@@ -1433,6 +1473,9 @@ pub struct RecurringProfilePackage {
 pub enum RecurringProfileMode {
     BridgeExecute,
     ConfigFanoutEquals,
+    CustomerGridFlatCurrent,
+    NoRunningCronRows,
+    ServicesIdCloudConfigEmpty,
     ThemeRegisteredAndDesignGridCurrent,
     MessageQueuePoisonPillSql,
 }

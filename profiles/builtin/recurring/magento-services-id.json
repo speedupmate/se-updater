@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-services-id-recurring",
+  "handlers": [
+    {
+      "module": "Magento_ServicesId",
+      "kind": "data",
+      "class_name": "Magento\\ServicesId\\Setup\\RecurringData",
+      "mode": "services_id_cloud_config_empty",
+      "reason": "environment id or cloud id is empty, so native handler would not call registry"
+    }
+  ]
+}

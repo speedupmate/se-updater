@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-customer-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Customer",
+      "kind": "data",
+      "class_name": "Magento\\Customer\\Setup\\RecurringData",
+      "mode": "customer_grid_flat_current",
+      "reason": "customer_grid_flat exists and customer_grid indexer is not invalid"
+    }
+  ]
+}

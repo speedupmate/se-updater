@@ -190,6 +190,9 @@ impl RecurringProfileHandler {
     fn validate(&self, path: &Path) -> Result<()> {
         match self.mode {
             RecurringProfileMode::BridgeExecute => {}
+            RecurringProfileMode::CustomerGridFlatCurrent => {}
+            RecurringProfileMode::NoRunningCronRows => {}
+            RecurringProfileMode::ServicesIdCloudConfigEmpty => {}
             RecurringProfileMode::ThemeRegisteredAndDesignGridCurrent => {}
             RecurringProfileMode::MessageQueuePoisonPillSql => {}
             RecurringProfileMode::ConfigFanoutEquals => {

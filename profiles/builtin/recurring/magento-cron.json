@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-cron-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Cron",
+      "kind": "schema",
+      "class_name": "Magento\\Cron\\Setup\\Recurring",
+      "mode": "no_running_cron_rows",
+      "reason": "no running cron rows require upgrade termination cleanup"
+    }
+  ]
+}

@@ -127,6 +127,19 @@ function se_updater_amqp_topology_predicate(?object $objectManager): array {
     }
 
     try {
+        $deploymentConfig = $objectManager->get(\Magento\Framework\App\DeploymentConfig::class);
+        $queueConfig = $deploymentConfig->getConfigData(\Magento\Framework\Amqp\Config::QUEUE_CONFIG) ?: [];
+        $hasNamedAmqpConnections = isset($queueConfig['connections'])
+            && is_array($queueConfig['connections'])
+            && !empty($queueConfig['connections']);
+        if (!$hasNamedAmqpConnections && !isset($queueConfig[\Magento\Framework\Amqp\Config::AMQP_CONFIG])) {
+            return [
+                'action' => 'predicate_skip',
+                'predicate' => $predicate,
+                'reason' => 'no AMQP deployment connections are configured',
+            ];
+        }
+
         $topologyConfig = $objectManager->get(
             \Magento\Framework\MessageQueue\Topology\ConfigInterface::class
         );
@@ -211,16 +224,16 @@ function se_updater_data_exporter_predicate(?object $objectManager): array {
 
     try {
         $indexerCollection = $objectManager->get(\Magento\Indexer\Model\Indexer\Collection::class);
-        $actionFactory = $objectManager->get(\Magento\Framework\Indexer\ActionFactory::class);
+        $objectManagerConfig = $objectManager->get(\Magento\Framework\ObjectManager\ConfigInterface::class);
         $feedIndexers = 0;
         $notScheduled = [];
         foreach ($indexerCollection->getItems() as $indexer) {
             try {
-                $indexerAction = $actionFactory->create($indexer->getActionClass());
+                $actionClass = $objectManagerConfig->getInstanceType($indexer->getActionClass());
             } catch (Throwable $e) {
                 continue;
             }
-            if ($indexerAction instanceof \Magento\DataExporter\Model\Indexer\FeedIndexer) {
+            if (is_a($actionClass, \Magento\DataExporter\Model\Indexer\FeedIndexer::class, true)) {
                 $feedIndexers++;
                 if ($indexer->isScheduled() === false) {
                     $notScheduled[] = $indexer->getId();

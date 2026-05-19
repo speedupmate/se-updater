@@ -1,5 +1,7 @@
 use crate::error::{Error, Result};
-use crate::recurring::{RecurringAction, RecurringHandler, RecurringKind, RecurringPlan};
+use crate::recurring::{
+    RecurringAction, RecurringHandler, RecurringKind, RecurringPlan, RecurringProfileMode,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::process::Command;
@@ -41,8 +43,12 @@ $allowed = [
     'Magento\\Indexer\\Setup\\Recurring' => 'schema',
     'Magento\\MessageQueue\\Setup\\Recurring' => 'schema',
     'Magento\\ConfigurableSampleData\\Setup\\RecurringData' => 'data',
-    'Adyen\\Payment\\Setup\\RecurringData' => 'data',
 ];
+
+function se_updater_profile_bridge_allowed(array $handler): bool {
+    $profile = $handler['profile'] ?? null;
+    return is_array($profile) && ($profile['mode'] ?? '') === 'bridge_execute';
+}
 
 try {
     $bootstrap = \Magento\Framework\App\Bootstrap::create(BP, $_SERVER);
@@ -63,7 +69,7 @@ try {
         $className = (string)($handler['class_name'] ?? '');
         $module = (string)($handler['module'] ?? '');
         $kind = se_updater_kind($handler);
-        if (!isset($allowed[$className]) || $allowed[$className] !== $kind) {
+        if ((!isset($allowed[$className]) || $allowed[$className] !== $kind) && !se_updater_profile_bridge_allowed($handler)) {
             se_updater_fail('recurring handler is not allowlisted for bridge execution: ' . $className . ' ' . $kind, 20);
         }
         if (!class_exists($className)) {
@@ -113,7 +119,6 @@ const SUPPORTED_REQUIRES_NATIVE: &[(&str, RecurringKind)] = &[
     ("Magento_Indexer", RecurringKind::Schema),
     ("Magento_MessageQueue", RecurringKind::Schema),
     ("Magento_ConfigurableSampleData", RecurringKind::Data),
-    ("Adyen_Payment", RecurringKind::Data),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +206,10 @@ fn is_supported(handler: &RecurringHandler) -> bool {
     SUPPORTED_REQUIRES_NATIVE
         .iter()
         .any(|(module, kind)| handler.module == *module && handler.kind == *kind)
+        || handler
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.mode == RecurringProfileMode::BridgeExecute)
 }
 
 #[cfg(test)]
@@ -242,6 +251,30 @@ mod tests {
         assert!(!can_execute_plan(&plan));
     }
 
+    #[test]
+    fn plan_is_executable_when_third_party_profile_allows_bridge() {
+        let mut handler = handler(
+            "Vendor_Module",
+            RecurringKind::Data,
+            RecurringAction::RequiresNative,
+        );
+        handler.profile = Some(crate::recurring::RecurringHandlerProfile {
+            name: "vendor-module".to_string(),
+            path: "rust/se-updater/profiles/recurring/vendor-module.json".to_string(),
+            mode: RecurringProfileMode::BridgeExecute,
+            package: None,
+        });
+        let plan = RecurringPlan {
+            schema_version: 1,
+            captured_at_unix: 1,
+            enabled_modules: 1,
+            handlers: vec![handler],
+            summary: Default::default(),
+        };
+
+        assert!(can_execute_plan(&plan));
+    }
+
     fn handler(module: &str, kind: RecurringKind, action: RecurringAction) -> RecurringHandler {
         RecurringHandler {
             module: module.to_string(),
@@ -251,6 +284,8 @@ mod tests {
             action,
             predicate: None,
             reason: "test".to_string(),
+            classification_elapsed_ms: None,
+            profile: None,
         }
     }
 }

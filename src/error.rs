@@ -27,6 +27,16 @@ pub enum Error {
     #[error("recurring setup probe failed with exit code {code:?}: {stderr}")]
     RecurringProbeExit { code: Option<i32>, stderr: String },
 
+    #[error("recurring profile json error for {path}: {source}")]
+    RecurringProfileJson {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("invalid recurring profile {path}: {message}")]
+    RecurringProfileInvalid { path: PathBuf, message: String },
+
     #[error("recurring executor cannot run handler: {0}")]
     RecurringExecutorUnsupported(String),
 

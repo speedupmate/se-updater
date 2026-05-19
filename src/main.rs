@@ -8,6 +8,7 @@ mod manifest;
 mod native;
 mod recurring;
 mod recurring_executor;
+mod recurring_profiles;
 mod report;
 mod rollout;
 mod state;
@@ -23,8 +24,9 @@ use manifest::build_manifest;
 use native::{
     replay_native_output, replay_native_output_with_cleanup, run_native_upgrade, NativeUpgrade,
 };
-use recurring::{build_recurring_plan, RecurringAction, RecurringPlan};
+use recurring::{RecurringAction, RecurringHandler, RecurringPlan};
 use recurring_executor::{can_execute_plan, execute_recurring_handlers, has_handlers_to_execute};
+use recurring_profiles::build_recurring_plan_with_profiles;
 use report::{Operation, RunMetrics, RunReport};
 use state::{append_history, load_state, read_history, write_last_decision, write_state, State};
 use std::path::{Path, PathBuf};
@@ -238,7 +240,7 @@ fn run() -> Result<()> {
         }
         Commands::Rollout(command) => print_rollout(&root, command)?,
         Commands::RecurringPlan(command) => {
-            let plan = build_recurring_plan(&root)?;
+            let plan = build_recurring_plan_with_profiles(&root)?;
             if command.json {
                 print_json(&plan, false)?;
             } else {
@@ -493,7 +495,7 @@ fn apply_recurring_gate(
     }
 
     let start = Instant::now();
-    match build_recurring_plan(root) {
+    match build_recurring_plan_with_profiles(root) {
         Ok(plan) => {
             let elapsed = Some(elapsed_ms(start));
             if plan.has_blockers() && !can_execute_plan(&plan) {
@@ -595,8 +597,12 @@ fn print_recurring_plan(plan: &RecurringPlan) {
     println!("handlers:");
     for handler in &plan.handlers {
         println!(
-            "  - {} {:?} {:?}: {}",
-            handler.module, handler.kind, handler.action, handler.reason
+            "  - {} {:?} {:?}: {}{}",
+            handler.module,
+            handler.kind,
+            handler.action,
+            handler.reason,
+            handler_suffix(handler)
         );
     }
 }
@@ -634,8 +640,12 @@ fn print_recurring_gate(plan: Option<&RecurringPlan>, error: Option<&str>, verbo
     println!("recurring_blockers:");
     for handler in plan.blockers() {
         println!(
-            "  - {} {:?} {:?}: {}",
-            handler.module, handler.kind, handler.action, handler.reason
+            "  - {} {:?} {:?}: {}{}",
+            handler.module,
+            handler.kind,
+            handler.action,
+            handler.reason,
+            handler_suffix(handler)
         );
     }
 
@@ -647,11 +657,25 @@ fn print_recurring_gate(plan: Option<&RecurringPlan>, error: Option<&str>, verbo
             .filter(|handler| handler.action == RecurringAction::PredicateSkip)
         {
             println!(
-                "  - {} {:?}: {}",
-                handler.module, handler.kind, handler.reason
+                "  - {} {:?}: {}{}",
+                handler.module,
+                handler.kind,
+                handler.reason,
+                handler_suffix(handler)
             );
         }
     }
+}
+
+fn handler_suffix(handler: &RecurringHandler) -> String {
+    let mut suffix = String::new();
+    if let Some(profile) = &handler.profile {
+        suffix.push_str(&format!(" [profile: {}]", profile.name));
+    }
+    if let Some(ms) = handler.classification_elapsed_ms {
+        suffix.push_str(&format!(" [classify: {ms}ms]"));
+    }
+    suffix
 }
 
 fn print_doctor(report: &doctor::DoctorReport) {

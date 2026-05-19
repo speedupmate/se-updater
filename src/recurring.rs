@@ -1137,6 +1137,11 @@ function se_updater_apply_profile_classification(
         $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
         return $classification;
     }
+    if ($mode === 'indexer_state_hashes_and_mview_triggers_match') {
+        $classification = se_updater_indexer_predicate($pdo, $prefix, $objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
     if ($mode === 'no_amqp_topology_resources') {
         $classification = se_updater_amqp_topology_predicate($objectManager);
         $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
@@ -1227,7 +1232,11 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_Indexer' && $kind === 'schema') {
-        return se_updater_indexer_predicate($pdo, $prefix, $objectManager);
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_Indexer schema recurring requires a built-in profile contract',
+        ];
     }
 
     if ($module === 'Magento_Integration' && $kind === 'schema') {
@@ -1509,6 +1518,7 @@ pub enum RecurringProfileMode {
     CustomerGridFlatCurrent,
     DataExporterFeedIndexersScheduled,
     ExternalFkConstraintsExist,
+    IndexerStateHashesAndMviewTriggersMatch,
     NoAmqpTopologyResources,
     NoConfigBasedIntegrations,
     NoRunningCronRows,

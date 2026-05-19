@@ -1,6 +1,7 @@
 use crate::decision::Decision;
 use crate::recurring::RecurringPlan;
 use crate::recurring_executor::RecurringExecutorResult;
+use crate::recurring_runtime::RecurringRuntimeState;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ pub struct RunMetrics {
     pub db_probe_ms: Option<u128>,
     pub decision_ms: Option<u128>,
     pub recurring_plan_ms: Option<u128>,
+    pub recurring_runtime_ms: Option<u128>,
     pub recurring_execute_ms: Option<u128>,
     pub native_ms: Option<u128>,
     pub skip_side_effect_ms: Option<u128>,
@@ -48,6 +50,8 @@ pub struct RunReport {
     pub native_error: Option<String>,
     pub state_capture_error: Option<String>,
     pub recurring_plan_error: Option<String>,
+    pub recurring_plan_source: Option<String>,
+    pub recurring_runtime_state: Option<RecurringRuntimeState>,
     pub recurring_plan: Option<RecurringPlan>,
     pub recurring_executor_error: Option<String>,
     pub recurring_executor_result: Option<RecurringExecutorResult>,
@@ -85,6 +89,8 @@ impl RunReport {
             native_error: None,
             state_capture_error: None,
             recurring_plan_error: None,
+            recurring_plan_source: None,
+            recurring_runtime_state: None,
             recurring_plan: None,
             recurring_executor_error: None,
             recurring_executor_result: None,

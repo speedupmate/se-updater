@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-theme-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Theme",
+      "kind": "data",
+      "class_name": "Magento\\Theme\\Setup\\RecurringData",
+      "mode": "theme_registered_and_design_grid_current",
+      "reason": "filesystem themes already match DB and design_config_grid is not invalid"
+    }
+  ]
+}

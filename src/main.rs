@@ -9,6 +9,7 @@ mod native;
 mod recurring;
 mod recurring_executor;
 mod recurring_profiles;
+mod recurring_runtime;
 mod report;
 mod rollout;
 mod state;
@@ -26,7 +27,13 @@ use native::{
 };
 use recurring::{RecurringAction, RecurringHandler, RecurringPlan};
 use recurring_executor::{can_execute_plan, execute_recurring_handlers, has_handlers_to_execute};
-use recurring_profiles::build_recurring_plan_with_profiles;
+use recurring_profiles::{
+    build_recurring_plan_with_profile_payload, build_recurring_plan_with_profiles,
+    recurring_profile_payload,
+};
+use recurring_runtime::{
+    profile_payload_hash, read_recurring_runtime_state, RecurringRuntimeState,
+};
 use report::{Operation, RunMetrics, RunReport};
 use state::{append_history, load_state, read_history, write_last_decision, write_state, State};
 use std::path::{Path, PathBuf};
@@ -175,14 +182,18 @@ fn run() -> Result<()> {
             } else {
                 decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
             };
-            let (decision, recurring_plan, recurring_error, _) =
-                apply_recurring_gate(&root, decision);
+            let recurring_gate = apply_recurring_gate(&root, decision, state.as_ref());
+            let decision = recurring_gate.decision;
             if command.json {
                 print_json(&decision, false)?;
             } else {
                 print_decision(&decision);
                 print_state_error(state_error.as_deref());
-                print_recurring_gate(recurring_plan.as_ref(), recurring_error.as_deref(), false);
+                print_recurring_gate(
+                    recurring_gate.plan.as_ref(),
+                    recurring_gate.error.as_deref(),
+                    false,
+                );
             }
         }
         Commands::Explain(command) => {
@@ -194,14 +205,18 @@ fn run() -> Result<()> {
             } else {
                 decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
             };
-            let (decision, recurring_plan, recurring_error, _) =
-                apply_recurring_gate(&root, decision);
+            let recurring_gate = apply_recurring_gate(&root, decision, state.as_ref());
+            let decision = recurring_gate.decision;
             if command.json {
                 print_json(&decision, false)?;
             } else {
                 print_decision(&decision);
                 print_state_error(state_error.as_deref());
-                print_recurring_gate(recurring_plan.as_ref(), recurring_error.as_deref(), true);
+                print_recurring_gate(
+                    recurring_gate.plan.as_ref(),
+                    recurring_gate.error.as_deref(),
+                    true,
+                );
                 print_changes(&decision);
             }
         }
@@ -301,18 +316,18 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     };
     metrics.decision_ms = Some(elapsed_ms(decision_start));
 
-    let (recurring_decision, recurring_plan, recurring_error, recurring_plan_ms) =
-        if config.force_native || native_upgrade.has_extra_args() {
-            (decision, None, None, None)
-        } else {
-            apply_recurring_gate(&root, decision)
-        };
-    decision = if config.monitor {
-        decision::monitor_decision(recurring_decision)
+    let recurring_gate = if config.force_native || native_upgrade.has_extra_args() {
+        RecurringGateResult::skipped(decision)
     } else {
-        recurring_decision
+        apply_recurring_gate(&root, decision, state.as_ref())
     };
-    metrics.recurring_plan_ms = recurring_plan_ms;
+    decision = if config.monitor {
+        decision::monitor_decision(recurring_gate.decision)
+    } else {
+        recurring_gate.decision
+    };
+    metrics.recurring_plan_ms = recurring_gate.plan_ms;
+    metrics.recurring_runtime_ms = recurring_gate.runtime_ms;
     let native_command = native_upgrade.command_preview();
     let mut report = RunReport::new(
         config.operation,
@@ -326,17 +341,19 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         metrics,
     );
     report.state_load_error = state_load_error;
-    report.recurring_plan = recurring_plan.clone();
-    report.recurring_plan_error = recurring_error.clone();
-    if let Some(error) = &recurring_error {
+    report.recurring_plan = recurring_gate.plan.clone();
+    report.recurring_runtime_state = recurring_gate.runtime_state.clone();
+    report.recurring_plan_source = recurring_gate.plan_source.clone();
+    report.recurring_plan_error = recurring_gate.error.clone();
+    if let Some(error) = &recurring_gate.error {
         report.state_capture_error = Some(format!("recurring plan failed: {error}"));
     }
 
     if config.explain || config.dry_run {
         print_decision(&decision);
         print_recurring_gate(
-            recurring_plan.as_ref(),
-            recurring_error.as_deref(),
+            report.recurring_plan.as_ref(),
+            report.recurring_plan_error.as_deref(),
             config.explain,
         );
         print_changes(&decision);
@@ -345,7 +362,8 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     if config.dry_run {
         persist_report(&root, &mut report, total_start)?;
         if decision.action == DecisionAction::Skip {
-            if recurring_plan
+            if report
+                .recurring_plan
                 .as_ref()
                 .is_some_and(|plan| has_handlers_to_execute(plan))
             {
@@ -367,12 +385,14 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             .as_ref()
             .and_then(|state| state.native_output_for(config.keep_generated))
         {
-            if let Some(plan) = recurring_plan
+            let executable_recurring_plan = report
+                .recurring_plan
                 .as_ref()
                 .filter(|plan| has_handlers_to_execute(plan))
-            {
+                .cloned();
+            if let Some(plan) = executable_recurring_plan {
                 let recurring_execute_start = Instant::now();
-                match execute_recurring_handlers(&root, plan) {
+                match execute_recurring_handlers(&root, &plan) {
                     Ok(result) => {
                         report.metrics.recurring_execute_ms =
                             Some(elapsed_ms(recurring_execute_start));
@@ -401,6 +421,25 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 match run_skip_side_effects(&root, config.keep_generated) {
                     Ok(cleanup_output) => {
                         report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+                        if let (Some(current_db_state), Some(recurring_plan), Some(runtime_state)) = (
+                            db_state.clone(),
+                            report.recurring_plan.clone(),
+                            report.recurring_runtime_state.clone(),
+                        ) {
+                            let state_write_start = Instant::now();
+                            write_state(
+                                &root,
+                                &State::new_after_skip(
+                                    manifest.clone(),
+                                    Some(current_db_state),
+                                    recurring_plan,
+                                    runtime_state,
+                                    state.as_ref(),
+                                ),
+                            )?;
+                            report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
+                            report.state_updated = true;
+                        }
                         persist_report(&root, &mut report, total_start)?;
                         if config.keep_generated {
                             replay_native_output(cached_output);
@@ -481,40 +520,136 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct RecurringGateResult {
+    decision: Decision,
+    plan: Option<RecurringPlan>,
+    runtime_state: Option<RecurringRuntimeState>,
+    error: Option<String>,
+    plan_ms: Option<u128>,
+    runtime_ms: Option<u128>,
+    plan_source: Option<String>,
+}
+
+impl RecurringGateResult {
+    fn skipped(decision: Decision) -> Self {
+        Self {
+            decision,
+            plan: None,
+            runtime_state: None,
+            error: None,
+            plan_ms: None,
+            runtime_ms: None,
+            plan_source: None,
+        }
+    }
+}
+
 fn apply_recurring_gate(
     root: &Path,
     decision: Decision,
-) -> (
-    Decision,
-    Option<RecurringPlan>,
-    Option<String>,
-    Option<u128>,
-) {
+    state: Option<&State>,
+) -> RecurringGateResult {
     if decision.action != DecisionAction::Skip {
-        return (decision, None, None, None);
+        return RecurringGateResult::skipped(decision);
     }
 
-    let start = Instant::now();
-    match build_recurring_plan_with_profiles(root) {
+    let profile_payload = match recurring_profile_payload(root) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return RecurringGateResult {
+                decision: decision::recurring_setup_required(decision),
+                plan: None,
+                runtime_state: None,
+                error: Some(error.to_string()),
+                plan_ms: None,
+                runtime_ms: None,
+                plan_source: None,
+            };
+        }
+    };
+    let profile_hash = profile_payload_hash(profile_payload.as_deref());
+
+    let runtime_start = Instant::now();
+    let runtime_state = match read_recurring_runtime_state(root, &profile_hash) {
+        Ok(runtime_state) => runtime_state,
+        Err(error) => {
+            return RecurringGateResult {
+                decision: decision::recurring_setup_required(decision),
+                plan: None,
+                runtime_state: None,
+                error: Some(error.to_string()),
+                plan_ms: None,
+                runtime_ms: Some(elapsed_ms(runtime_start)),
+                plan_source: None,
+            };
+        }
+    };
+    let runtime_ms = Some(elapsed_ms(runtime_start));
+
+    if let Some(plan) = cached_recurring_plan(state, &runtime_state) {
+        let decision = recurring_decision_for_plan(decision, &plan);
+        return RecurringGateResult {
+            decision,
+            plan: Some(plan),
+            runtime_state: Some(runtime_state),
+            error: None,
+            plan_ms: Some(0),
+            runtime_ms,
+            plan_source: Some("cached_runtime_match".to_string()),
+        };
+    }
+
+    let plan_start = Instant::now();
+    match build_recurring_plan_with_profile_payload(root, profile_payload.as_deref()) {
         Ok(plan) => {
-            let elapsed = Some(elapsed_ms(start));
-            if plan.has_blockers() && !can_execute_plan(&plan) {
-                (
-                    decision::recurring_setup_required(decision),
-                    Some(plan),
-                    None,
-                    elapsed,
-                )
-            } else {
-                (decision, Some(plan), None, elapsed)
+            let decision = recurring_decision_for_plan(decision, &plan);
+            RecurringGateResult {
+                decision,
+                plan: Some(plan),
+                runtime_state: Some(runtime_state),
+                error: None,
+                plan_ms: Some(elapsed_ms(plan_start)),
+                runtime_ms,
+                plan_source: Some("planner".to_string()),
             }
         }
-        Err(error) => (
-            decision::recurring_setup_required(decision),
-            None,
-            Some(error.to_string()),
-            Some(elapsed_ms(start)),
-        ),
+        Err(error) => RecurringGateResult {
+            decision: decision::recurring_setup_required(decision),
+            plan: None,
+            runtime_state: Some(runtime_state),
+            error: Some(error.to_string()),
+            plan_ms: Some(elapsed_ms(plan_start)),
+            runtime_ms,
+            plan_source: Some("planner".to_string()),
+        },
+    }
+}
+
+fn cached_recurring_plan(
+    state: Option<&State>,
+    runtime_state: &RecurringRuntimeState,
+) -> Option<RecurringPlan> {
+    let state = state?;
+    if state.tool_version != env!("CARGO_PKG_VERSION") {
+        return None;
+    }
+    let cached_runtime = state.last_success_recurring_runtime_state.as_ref()?;
+    if cached_runtime.schema_version != runtime_state.schema_version
+        || cached_runtime.predicate_contract_version != runtime_state.predicate_contract_version
+        || cached_runtime.profile_payload_hash != runtime_state.profile_payload_hash
+        || cached_runtime.hash != runtime_state.hash
+    {
+        return None;
+    }
+    state.last_success_recurring_plan.clone()
+}
+
+fn recurring_decision_for_plan(decision: Decision, plan: &RecurringPlan) -> Decision {
+    if plan.has_blockers() && !can_execute_plan(plan) {
+        decision::recurring_setup_required(decision)
+    } else {
+        decision
     }
 }
 
@@ -843,5 +978,137 @@ fn print_list(label: &str, values: &[String]) {
     println!("{label}:");
     for value in values {
         println!("  - {value}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{Manifest, ManifestStats};
+    use crate::recurring::{RecurringAction, RecurringKind, RecurringSummary};
+    use crate::recurring_runtime::RecurringRuntimeSection;
+
+    #[test]
+    fn cached_recurring_plan_reuses_plan_when_runtime_matches() {
+        let runtime = runtime_state("runtime-a", "profile-a", 1);
+        let plan = recurring_plan("Magento_MessageQueue", RecurringAction::RequiresNative);
+        let state = state_with_recurring(plan.clone(), runtime.clone());
+
+        let cached = cached_recurring_plan(Some(&state), &runtime).expect("cached plan");
+
+        assert_eq!(cached.handlers[0].module, plan.handlers[0].module);
+    }
+
+    #[test]
+    fn cached_recurring_plan_rejects_runtime_mismatch() {
+        let runtime = runtime_state("runtime-a", "profile-a", 1);
+        let changed_runtime = runtime_state("runtime-b", "profile-a", 1);
+        let plan = recurring_plan("Magento_MessageQueue", RecurringAction::RequiresNative);
+        let state = state_with_recurring(plan, runtime);
+
+        assert!(cached_recurring_plan(Some(&state), &changed_runtime).is_none());
+    }
+
+    #[test]
+    fn cached_recurring_plan_rejects_profile_payload_mismatch() {
+        let runtime = runtime_state("runtime-a", "profile-a", 1);
+        let changed_runtime = runtime_state("runtime-a", "profile-b", 1);
+        let plan = recurring_plan("Magento_MessageQueue", RecurringAction::RequiresNative);
+        let state = state_with_recurring(plan, runtime);
+
+        assert!(cached_recurring_plan(Some(&state), &changed_runtime).is_none());
+    }
+
+    #[test]
+    fn cached_recurring_plan_rejects_contract_mismatch() {
+        let runtime = runtime_state("runtime-a", "profile-a", 1);
+        let changed_runtime = runtime_state("runtime-a", "profile-a", 2);
+        let plan = recurring_plan("Magento_MessageQueue", RecurringAction::RequiresNative);
+        let state = state_with_recurring(plan, runtime);
+
+        assert!(cached_recurring_plan(Some(&state), &changed_runtime).is_none());
+    }
+
+    fn state_with_recurring(plan: RecurringPlan, runtime: RecurringRuntimeState) -> State {
+        State {
+            schema_version: state::STATE_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            updated_at_unix: 1,
+            last_success_manifest: manifest(),
+            last_success_db_state: None,
+            last_success_native_output: None,
+            last_success_native_outputs: Vec::new(),
+            last_success_recurring_plan: Some(plan),
+            last_success_recurring_runtime_state: Some(runtime),
+        }
+    }
+
+    fn manifest() -> Manifest {
+        Manifest {
+            schema_version: manifest::MANIFEST_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            generated_at_unix: 1,
+            root: "/tmp/magento".to_string(),
+            manifest_hash: "manifest".to_string(),
+            entries: Vec::new(),
+            missing_required: Vec::new(),
+            stats: ManifestStats {
+                entries: 0,
+                missing_required: 0,
+                bytes_hashed: 0,
+            },
+        }
+    }
+
+    fn recurring_plan(module: &str, action: RecurringAction) -> RecurringPlan {
+        RecurringPlan {
+            schema_version: recurring::RECURRING_PLAN_SCHEMA_VERSION,
+            captured_at_unix: 1,
+            enabled_modules: 1,
+            handlers: vec![RecurringHandler {
+                module: module.to_string(),
+                kind: RecurringKind::Schema,
+                class_name: format!("{}\\Setup\\Recurring", module.replace('_', "\\")),
+                path: format!("vendor/{module}/Setup/Recurring.php"),
+                action,
+                predicate: None,
+                reason: "test".to_string(),
+                classification_elapsed_ms: None,
+                profile: None,
+            }],
+            summary: RecurringSummary {
+                handlers: 1,
+                schema_handlers: 1,
+                data_handlers: 0,
+                predicate_skips: usize::from(action == RecurringAction::PredicateSkip),
+                requires_native: usize::from(action == RecurringAction::RequiresNative),
+                unknown: usize::from(action == RecurringAction::Unknown),
+            },
+        }
+    }
+
+    fn runtime_state(
+        hash: &str,
+        profile_hash: &str,
+        contract_version: u32,
+    ) -> RecurringRuntimeState {
+        RecurringRuntimeState {
+            schema_version: recurring_runtime::RECURRING_RUNTIME_SCHEMA_VERSION,
+            predicate_contract_version: contract_version,
+            captured_at_unix: 1,
+            hash: hash.to_string(),
+            profile_payload_hash: profile_hash.to_string(),
+            connection: db::DbConnectionFingerprint {
+                resource: "default".to_string(),
+                database: "magento".to_string(),
+                table_prefix: "".to_string(),
+            },
+            sections: vec![RecurringRuntimeSection {
+                name: "indexer_state".to_string(),
+                missing: false,
+                rows: 1,
+                sha256: "section".to_string(),
+            }],
+        }
     }
 }

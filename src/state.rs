@@ -2,6 +2,8 @@ use crate::db::DbState;
 use crate::error::{IoContext, Result};
 use crate::manifest::Manifest;
 use crate::native::NativeOutput;
+use crate::recurring::RecurringPlan;
+use crate::recurring_runtime::RecurringRuntimeState;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -9,7 +11,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const STATE_SCHEMA_VERSION: u32 = 3;
+pub const STATE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -23,6 +25,10 @@ pub struct State {
     pub last_success_native_output: Option<NativeOutput>,
     #[serde(default)]
     pub last_success_native_outputs: Vec<NativeOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_recurring_plan: Option<RecurringPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_recurring_runtime_state: Option<RecurringRuntimeState>,
 }
 
 impl State {
@@ -36,6 +42,8 @@ impl State {
             last_success_db_state: db_state,
             last_success_native_output: None,
             last_success_native_outputs: Vec::new(),
+            last_success_recurring_plan: None,
+            last_success_recurring_runtime_state: None,
         }
     }
 
@@ -60,6 +68,32 @@ impl State {
             last_success_db_state: db_state,
             last_success_native_output: None,
             last_success_native_outputs: outputs,
+            last_success_recurring_plan: None,
+            last_success_recurring_runtime_state: None,
+        }
+    }
+
+    pub fn new_after_skip(
+        manifest: Manifest,
+        db_state: Option<DbState>,
+        recurring_plan: RecurringPlan,
+        recurring_runtime_state: RecurringRuntimeState,
+        previous_state: Option<&State>,
+    ) -> Self {
+        let outputs = previous_state
+            .map(Self::native_outputs_for_carry_forward)
+            .unwrap_or_default();
+
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            updated_at_unix: unix_now(),
+            last_success_manifest: manifest,
+            last_success_db_state: db_state,
+            last_success_native_output: None,
+            last_success_native_outputs: outputs,
+            last_success_recurring_plan: Some(recurring_plan),
+            last_success_recurring_runtime_state: Some(recurring_runtime_state),
         }
     }
 

@@ -1,7 +1,6 @@
 use crate::error::{Error, IoContext, Result};
 use crate::recurring::{
-    build_recurring_plan_with_profile_payload, RecurringKind, RecurringPlan, RecurringProfileMode,
-    RecurringProfilePackage,
+    RecurringKind, RecurringPlan, RecurringProfileMode, RecurringProfilePackage,
 };
 use crate::util::normalize_path;
 use serde::{Deserialize, Serialize};
@@ -11,19 +10,30 @@ use std::path::{Path, PathBuf};
 
 const PROFILE_SCHEMA_VERSION: u32 = 1;
 const PROFILE_DIRS: &[&str] = &[
+    "rust/se-updater/profiles/builtin/recurring",
     "rust/se-updater/profiles/recurring",
     ".se-updater/recurring-profiles",
 ];
 
 pub fn build_recurring_plan_with_profiles(root: &Path) -> Result<RecurringPlan> {
-    let profile_handlers = load_profile_payload_handlers(root)?;
-    let payload = if profile_handlers.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&profile_handlers)?)
-    };
-
+    let payload = recurring_profile_payload(root)?;
     build_recurring_plan_with_profile_payload(root, payload.as_deref())
+}
+
+pub fn build_recurring_plan_with_profile_payload(
+    root: &Path,
+    profile_payload: Option<&str>,
+) -> Result<RecurringPlan> {
+    crate::recurring::build_recurring_plan_with_profile_payload(root, profile_payload)
+}
+
+pub fn recurring_profile_payload(root: &Path) -> Result<Option<String>> {
+    let profile_handlers = load_profile_payload_handlers(root)?;
+    if profile_handlers.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::to_string(&profile_handlers)?))
+    }
 }
 
 fn load_profile_payload_handlers(root: &Path) -> Result<Vec<PlannerProfileHandler>> {
@@ -180,6 +190,8 @@ impl RecurringProfileHandler {
     fn validate(&self, path: &Path) -> Result<()> {
         match self.mode {
             RecurringProfileMode::BridgeExecute => {}
+            RecurringProfileMode::ThemeRegisteredAndDesignGridCurrent => {}
+            RecurringProfileMode::MessageQueuePoisonPillSql => {}
             RecurringProfileMode::ConfigFanoutEquals => {
                 let Some(predicate) = &self.config_fanout_equals else {
                     return Err(Error::RecurringProfileInvalid {
@@ -391,6 +403,35 @@ mod tests {
             .contains("must declare config_fanout_equals"));
     }
 
+    #[test]
+    fn built_in_profile_payload_is_loaded() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_built_in_profile(
+            temp.path(),
+            r#"{
+              "schema_version": 1,
+              "name": "magento-message-queue-recurring",
+              "handlers": [{
+                "module": "Magento_MessageQueue",
+                "kind": "schema",
+                "class_name": "Magento\\MessageQueue\\Setup\\Recurring",
+                "mode": "message_queue_poison_pill_sql",
+                "reason": "native handler writes a new queue poison pill version after each setup:upgrade"
+              }]
+            }"#,
+        );
+
+        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0].module, "Magento_MessageQueue");
+        assert_eq!(
+            handlers[0].mode,
+            RecurringProfileMode::MessageQueuePoisonPillSql
+        );
+        assert_eq!(handlers[0].profile.name, "magento-message-queue-recurring");
+    }
+
     fn config_fanout_profile() -> &'static str {
         r#"{
           "schema_version": 1,
@@ -431,5 +472,11 @@ mod tests {
         let dir = root.join("rust/se-updater/profiles/recurring");
         fs::create_dir_all(&dir).expect("create profile dir");
         fs::write(dir.join("profile.json"), contents).expect("write profile");
+    }
+
+    fn write_built_in_profile(root: &Path, contents: &str) {
+        let dir = root.join("rust/se-updater/profiles/builtin/recurring");
+        fs::create_dir_all(&dir).expect("create built-in profile dir");
+        fs::write(dir.join("profile.json"), contents).expect("write built-in profile");
     }
 }

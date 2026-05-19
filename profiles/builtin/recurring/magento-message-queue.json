@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-message-queue-recurring",
+  "handlers": [
+    {
+      "module": "Magento_MessageQueue",
+      "kind": "schema",
+      "class_name": "Magento\\MessageQueue\\Setup\\Recurring",
+      "mode": "message_queue_poison_pill_sql",
+      "reason": "native handler writes a new queue poison pill version after each setup:upgrade"
+    }
+  ]
+}

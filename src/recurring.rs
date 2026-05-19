@@ -51,6 +51,168 @@ function se_updater_fk_exists(PDO $pdo, string $prefix, string $externalTable, s
     return (int)$stmt->fetchColumn() > 0;
 }
 
+
+function se_updater_theme_registrations(string $root): array {
+    $autoloadPath = $root . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'autoload.php';
+    if (!is_file($autoloadPath)) {
+        return [];
+    }
+    require_once $autoloadPath;
+    $nonComposerPath = $root . DIRECTORY_SEPARATOR . 'app' . DIRECTORY_SEPARATOR . 'etc' . DIRECTORY_SEPARATOR . 'NonComposerComponentRegistration.php';
+    if (is_file($nonComposerPath)) {
+        require_once $nonComposerPath;
+    }
+    if (!class_exists(\Magento\Framework\Component\ComponentRegistrar::class)) {
+        return [];
+    }
+
+    $registrar = new \Magento\Framework\Component\ComponentRegistrar();
+    $paths = $registrar->getPaths(\Magento\Framework\Component\ComponentRegistrar::THEME);
+    $themes = [];
+    foreach ($paths as $code => $path) {
+        $parts = explode('/', (string)$code, 3);
+        if (count($parts) !== 3) {
+            return ['__error' => 'invalid registered theme code: ' . (string)$code];
+        }
+        $themeXmlPath = rtrim((string)$path, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'theme.xml';
+        if (!is_file($themeXmlPath)) {
+            return ['__error' => 'registered theme is missing theme.xml: ' . (string)$code];
+        }
+        $previous = libxml_use_internal_errors(true);
+        $xml = simplexml_load_file($themeXmlPath);
+        libxml_clear_errors();
+        libxml_use_internal_errors($previous);
+        if (!$xml) {
+            return ['__error' => 'registered theme has unreadable theme.xml: ' . (string)$code];
+        }
+        $area = $parts[0];
+        $themePath = $parts[1] . '/' . $parts[2];
+        $parent = trim((string)($xml->parent ?? ''));
+        $themes[(string)$code] = [
+            'code' => (string)$code,
+            'area' => $area,
+            'theme_path' => $themePath,
+            'title' => trim((string)($xml->title ?? '')),
+            'parent_code' => $parent === '' ? '' : $area . '/' . $parent,
+        ];
+    }
+    ksort($themes);
+    return $themes;
+}
+
+function se_updater_theme_predicate(PDO $pdo, string $prefix, string $root): array {
+    $predicate = 'themes_registered_and_design_grid_current';
+    foreach (['theme', 'design_config_grid_flat', 'indexer_state'] as $table) {
+        if (!se_updater_table_exists($pdo, $prefix, $table)) {
+            return [
+                'action' => 'requires_native',
+                'predicate' => $predicate,
+                'reason' => $table . ' table is missing',
+            ];
+        }
+    }
+
+    $statusStmt = $pdo->prepare('SELECT status FROM ' . se_updater_table($prefix, 'indexer_state') . ' WHERE indexer_id = ?');
+    $statusStmt->execute(['design_config_grid']);
+    $status = $statusStmt->fetchColumn();
+    if ($status === false) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => 'design_config_grid indexer state is missing',
+        ];
+    }
+    if ((string)$status === 'invalid') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => $predicate,
+            'reason' => 'design_config_grid indexer is invalid',
+        ];
+    }
+
+    try {
+        $registered = se_updater_theme_registrations($root);
+        if (isset($registered['__error'])) {
+            return [
+                'action' => 'unknown',
+                'predicate' => $predicate,
+                'reason' => $registered['__error'],
+            ];
+        }
+        if (empty($registered)) {
+            return [
+                'action' => 'unknown',
+                'predicate' => $predicate,
+                'reason' => 'no filesystem themes discovered for comparison',
+            ];
+        }
+
+        $rows = $pdo->query(
+            'SELECT theme_id, parent_id, theme_path, theme_title, area, type, code FROM '
+            . se_updater_table($prefix, 'theme')
+            . ' WHERE type = 0 ORDER BY area, theme_path'
+        )->fetchAll(PDO::FETCH_ASSOC);
+        $dbByCode = [];
+        foreach ($rows as $row) {
+            $key = (string)$row['area'] . '/' . (string)$row['theme_path'];
+            $dbByCode[$key] = $row;
+        }
+
+        foreach ($registered as $code => $theme) {
+            if (!isset($dbByCode[$code])) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'registered filesystem theme is missing from DB: ' . $code,
+                ];
+            }
+            $dbTheme = $dbByCode[$code];
+            if ((string)$dbTheme['code'] !== (string)$theme['theme_path']) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'theme DB code differs for ' . $code,
+                ];
+            }
+            if ((string)$dbTheme['theme_title'] !== (string)$theme['title']) {
+                return [
+                    'action' => 'requires_native',
+                    'predicate' => $predicate,
+                    'reason' => 'theme DB title differs for ' . $code,
+                ];
+            }
+            if ($theme['parent_code'] !== '') {
+                if (!isset($dbByCode[$theme['parent_code']])) {
+                    return [
+                        'action' => 'requires_native',
+                        'predicate' => $predicate,
+                        'reason' => 'theme parent is missing from DB: ' . $theme['parent_code'],
+                    ];
+                }
+                if ((int)$dbTheme['parent_id'] !== (int)$dbByCode[$theme['parent_code']]['theme_id']) {
+                    return [
+                        'action' => 'requires_native',
+                        'predicate' => $predicate,
+                        'reason' => 'theme parent_id differs for ' . $code,
+                    ];
+                }
+            }
+        }
+
+        return [
+            'action' => 'predicate_skip',
+            'predicate' => $predicate,
+            'reason' => count($registered) . ' filesystem themes already match DB and design_config_grid is not invalid',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => $predicate,
+            'reason' => 'theme predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
 function se_updater_external_fk_predicate(PDO $pdo, string $prefix, ?object $objectManager, array $groups): array {
     $predicate = 'external_fk_constraints_exist';
     if ($objectManager === null) {
@@ -780,8 +942,11 @@ function se_updater_apply_profile_classification(
     string $kind,
     string $className,
     array $classification,
+    PDO $pdo,
+    string $prefix,
     ?object $objectManager,
-    array $profileHandlers
+    array $profileHandlers,
+    string $root
 ): array {
     if (($classification['action'] ?? '') !== 'unknown') {
         return $classification;
@@ -800,6 +965,19 @@ function se_updater_apply_profile_classification(
     if ($mode === 'config_fanout_equals') {
         return se_updater_profile_config_fanout_classification($objectManager, $profileHandler);
     }
+    if ($mode === 'theme_registered_and_design_grid_current') {
+        $classification = se_updater_theme_predicate($pdo, $prefix, $root);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'message_queue_poison_pill_sql') {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'message_queue_poison_pill_written_each_run',
+            'reason' => (string)($profileHandler['reason'] ?? 'native handler writes a new queue poison pill version after each setup:upgrade'),
+            'profile' => se_updater_profile_metadata($profileHandler, $mode),
+        ];
+    }
 
     return [
         'action' => 'unknown',
@@ -809,7 +987,7 @@ function se_updater_apply_profile_classification(
     ];
 }
 
-function se_updater_classify(string $module, string $kind, PDO $pdo, string $prefix, ?object $objectManager): array {
+function se_updater_classify(string $module, string $kind, PDO $pdo, string $prefix, ?object $objectManager, string $root): array {
     $externalFkPredicates = [
         'Magento_Catalog' => [[
             'entity' => \Magento\Catalog\Api\Data\CategoryInterface::class,
@@ -877,9 +1055,9 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
 
     if ($module === 'Magento_Theme' && $kind === 'data') {
         return [
-            'action' => 'requires_native',
-            'predicate' => 'theme_registration_and_design_config_reindex_run_each_time',
-            'reason' => 'native handler reindexes design_config_grid and registers filesystem themes',
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_Theme data recurring requires a built-in profile contract',
         ];
     }
 
@@ -901,9 +1079,9 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
 
     if ($module === 'Magento_MessageQueue' && $kind === 'schema') {
         return [
-            'action' => 'requires_native',
-            'predicate' => 'message_queue_poison_pill_written_each_run',
-            'reason' => 'native handler writes a new queue poison pill version after each setup:upgrade',
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_MessageQueue schema recurring requires a built-in profile contract',
         ];
     }
 
@@ -1152,14 +1330,17 @@ foreach ($enabledModules as $module) {
     if (is_file($schemaPath)) {
         $className = $baseClass . '\\Recurring';
         $classificationStart = microtime(true);
-        $classification = se_updater_classify($module, 'schema', $pdo, $prefix, $objectManager);
+        $classification = se_updater_classify($module, 'schema', $pdo, $prefix, $objectManager, $root);
         $classification = se_updater_apply_profile_classification(
             $module,
             'schema',
             $className,
             $classification,
+            $pdo,
+            $prefix,
             $objectManager,
-            $profileHandlers
+            $profileHandlers,
+            $root
         );
         $classificationElapsedMs = se_updater_elapsed_ms($classificationStart);
         $handlers[] = se_updater_handler(
@@ -1175,14 +1356,17 @@ foreach ($enabledModules as $module) {
     if (is_file($dataPath)) {
         $className = $baseClass . '\\RecurringData';
         $classificationStart = microtime(true);
-        $classification = se_updater_classify($module, 'data', $pdo, $prefix, $objectManager);
+        $classification = se_updater_classify($module, 'data', $pdo, $prefix, $objectManager, $root);
         $classification = se_updater_apply_profile_classification(
             $module,
             'data',
             $className,
             $classification,
+            $pdo,
+            $prefix,
             $objectManager,
-            $profileHandlers
+            $profileHandlers,
+            $root
         );
         $classificationElapsedMs = se_updater_elapsed_ms($classificationStart);
         $handlers[] = se_updater_handler(
@@ -1249,6 +1433,8 @@ pub struct RecurringProfilePackage {
 pub enum RecurringProfileMode {
     BridgeExecute,
     ConfigFanoutEquals,
+    ThemeRegisteredAndDesignGridCurrent,
+    MessageQueuePoisonPillSql,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

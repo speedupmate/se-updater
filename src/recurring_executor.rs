@@ -114,10 +114,113 @@ try {
 }
 "#;
 
+const MESSAGE_QUEUE_EXECUTOR_PHP: &str = r#"
+function se_updater_fail(string $message, int $code): void {
+    fwrite(STDERR, $message . PHP_EOL);
+    exit($code);
+}
+
+function se_updater_quote_identifier(string $identifier): string {
+    if (!preg_match('/^[A-Za-z0-9_]+$/', $identifier)) {
+        se_updater_fail('unsafe table identifier: ' . $identifier, 20);
+    }
+    return '`' . str_replace('`', '``', $identifier) . '`';
+}
+
+function se_updater_table(string $prefix, string $name): string {
+    return se_updater_quote_identifier($prefix . $name);
+}
+
+$root = getenv('SE_UPDATER_ROOT') ?: getcwd();
+$envPath = rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'app/etc/env.php';
+$payload = getenv('SE_UPDATER_RECURRING_HANDLERS') ?: '';
+if (!is_file($envPath)) {
+    se_updater_fail('missing env.php: ' . $envPath, 10);
+}
+if ($payload === '') {
+    se_updater_fail('missing recurring handler payload', 11);
+}
+$handlers = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+if (!is_array($handlers)) {
+    se_updater_fail('recurring handler payload must decode to an array', 12);
+}
+
+$env = require $envPath;
+$db = $env['db'] ?? [];
+$connections = $db['connection'] ?? [];
+$connectionName = $env['resource']['default_setup']['connection'] ?? 'default';
+$connection = $connections[$connectionName] ?? $connections['default'] ?? null;
+if (!is_array($connection)) {
+    se_updater_fail('missing default DB connection in env.php', 13);
+}
+$prefix = (string)($db['table_prefix'] ?? '');
+if ($prefix !== '' && !preg_match('/^[A-Za-z0-9_]+$/', $prefix)) {
+    se_updater_fail('unsafe table prefix: ' . $prefix, 14);
+}
+
+$host = (string)($connection['host'] ?? 'localhost');
+$dbname = (string)($connection['dbname'] ?? '');
+$username = (string)($connection['username'] ?? '');
+$password = (string)($connection['password'] ?? '');
+$port = isset($connection['port']) ? (string)$connection['port'] : '';
+if ($dbname === '') {
+    se_updater_fail('missing DB name in env.php', 15);
+}
+if ($port === '' && preg_match('/^([^:]+):(\d+)$/', $host, $matches)) {
+    $host = $matches[1];
+    $port = $matches[2];
+}
+if ($host !== '' && $host[0] === '/') {
+    $dsn = 'mysql:unix_socket=' . $host . ';dbname=' . $dbname . ';charset=utf8mb4';
+} else {
+    $dsn = 'mysql:host=' . $host . ';dbname=' . $dbname . ';charset=utf8mb4';
+    if ($port !== '') {
+        $dsn .= ';port=' . $port;
+    }
+}
+$pdo = new PDO($dsn, $username, $password, [
+    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$init = (string)($connection['initStatements'] ?? '');
+if ($init !== '') {
+    $pdo->exec($init);
+}
+
+$table = se_updater_table($prefix, 'queue_poison_pill');
+$version = uniqid('version-');
+$start = microtime(true);
+$count = (int)$pdo->query('SELECT COUNT(*) FROM ' . $table)->fetchColumn();
+if ($count > 0) {
+    $stmt = $pdo->prepare('UPDATE ' . $table . ' SET version = ?');
+    $stmt->execute([$version]);
+} else {
+    $stmt = $pdo->prepare('INSERT INTO ' . $table . ' (version) VALUES (?)');
+    $stmt->execute([$version]);
+}
+$elapsedMs = (int)round((microtime(true) - $start) * 1000);
+
+$executed = [];
+foreach ($handlers as $handler) {
+    $executed[] = [
+        'module' => (string)($handler['module'] ?? 'Magento_MessageQueue'),
+        'kind' => (string)($handler['kind'] ?? 'schema'),
+        'class_name' => (string)($handler['class_name'] ?? 'Magento\\MessageQueue\\Setup\\Recurring'),
+        'dry_run' => false,
+        'elapsed_ms' => $elapsedMs,
+    ];
+}
+
+echo json_encode([
+    'schema_version' => 1,
+    'dry_run' => false,
+    'executed' => $executed,
+], JSON_THROW_ON_ERROR);
+"#;
+
 const SUPPORTED_REQUIRES_NATIVE: &[(&str, RecurringKind)] = &[
     ("Magento_Theme", RecurringKind::Data),
     ("Magento_Indexer", RecurringKind::Schema),
-    ("Magento_MessageQueue", RecurringKind::Schema),
     ("Magento_ConfigurableSampleData", RecurringKind::Data),
 ];
 
@@ -179,11 +282,12 @@ pub fn execute_recurring_handlers(
     }
 
     let payload = serde_json::to_string(&handlers)?;
+    let script = executor_script_for_handlers(&handlers);
     let output = Command::new("php")
         .arg("-d")
         .arg("display_errors=stderr")
         .arg("-r")
-        .arg(RECURRING_EXECUTOR_PHP)
+        .arg(script)
         .current_dir(root)
         .env("SE_UPDATER_ROOT", root)
         .env("SE_UPDATER_RECURRING_HANDLERS", payload)
@@ -202,14 +306,37 @@ pub fn execute_recurring_handlers(
     )?)
 }
 
+fn executor_script_for_handlers(handlers: &[&RecurringHandler]) -> &'static str {
+    if handlers
+        .iter()
+        .all(|handler| is_message_queue_handler(handler))
+    {
+        MESSAGE_QUEUE_EXECUTOR_PHP
+    } else {
+        RECURRING_EXECUTOR_PHP
+    }
+}
+
+fn is_message_queue_handler(handler: &RecurringHandler) -> bool {
+    handler.module == "Magento_MessageQueue"
+        && handler.kind == RecurringKind::Schema
+        && handler
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.mode == RecurringProfileMode::MessageQueuePoisonPillSql)
+}
+
 fn is_supported(handler: &RecurringHandler) -> bool {
     SUPPORTED_REQUIRES_NATIVE
         .iter()
         .any(|(module, kind)| handler.module == *module && handler.kind == *kind)
-        || handler
-            .profile
-            .as_ref()
-            .is_some_and(|profile| profile.mode == RecurringProfileMode::BridgeExecute)
+        || handler.profile.as_ref().is_some_and(|profile| {
+            matches!(
+                profile.mode,
+                RecurringProfileMode::BridgeExecute
+                    | RecurringProfileMode::MessageQueuePoisonPillSql
+            )
+        })
 }
 
 #[cfg(test)]
@@ -222,11 +349,7 @@ mod tests {
             schema_version: 1,
             captured_at_unix: 1,
             enabled_modules: 1,
-            handlers: vec![handler(
-                "Magento_MessageQueue",
-                RecurringKind::Schema,
-                RecurringAction::RequiresNative,
-            )],
+            handlers: vec![message_queue_handler(RecurringAction::RequiresNative)],
             summary: Default::default(),
         };
 
@@ -275,6 +398,34 @@ mod tests {
         assert!(can_execute_plan(&plan));
     }
 
+    #[test]
+    fn message_queue_only_plan_uses_direct_executor_script() {
+        let message_queue = message_queue_handler(RecurringAction::RequiresNative);
+        let handlers = vec![&message_queue];
+
+        assert!(is_message_queue_handler(&message_queue));
+        assert_eq!(
+            executor_script_for_handlers(&handlers),
+            MESSAGE_QUEUE_EXECUTOR_PHP
+        );
+    }
+
+    #[test]
+    fn mixed_plan_uses_magento_bridge_executor_script() {
+        let message_queue = message_queue_handler(RecurringAction::RequiresNative);
+        let theme = handler(
+            "Magento_Theme",
+            RecurringKind::Data,
+            RecurringAction::RequiresNative,
+        );
+        let handlers = vec![&message_queue, &theme];
+
+        assert_eq!(
+            executor_script_for_handlers(&handlers),
+            RECURRING_EXECUTOR_PHP
+        );
+    }
+
     fn handler(module: &str, kind: RecurringKind, action: RecurringAction) -> RecurringHandler {
         RecurringHandler {
             module: module.to_string(),
@@ -287,5 +438,17 @@ mod tests {
             classification_elapsed_ms: None,
             profile: None,
         }
+    }
+
+    fn message_queue_handler(action: RecurringAction) -> RecurringHandler {
+        let mut handler = handler("Magento_MessageQueue", RecurringKind::Schema, action);
+        handler.profile = Some(crate::recurring::RecurringHandlerProfile {
+            name: "magento-message-queue-recurring".to_string(),
+            path: "rust/se-updater/profiles/builtin/recurring/magento-message-queue.json"
+                .to_string(),
+            mode: RecurringProfileMode::MessageQueuePoisonPillSql,
+            package: None,
+        });
+        handler
     }
 }

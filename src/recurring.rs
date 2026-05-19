@@ -308,21 +308,23 @@ function se_updater_indexer_predicate(PDO $pdo, string $prefix, ?object $objectM
         $resource = $objectManager->get(\Magento\Framework\App\ResourceConnection::class);
 
         $indexers = $indexerConfig->getIndexers();
+        $stateRows = $pdo->query(
+            'SELECT indexer_id, hash_config FROM ' . se_updater_table($prefix, 'indexer_state')
+        )->fetchAll(PDO::FETCH_KEY_PAIR);
+        $triggerStatements = $pdo->query(
+            'SELECT TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()'
+        )->fetchAll(PDO::FETCH_KEY_PAIR);
         $checkedIndexers = 0;
         $checkedTriggers = 0;
         foreach ($indexers as $indexerId => $config) {
-            $stmt = $pdo->prepare(
-                'SELECT hash_config FROM ' . se_updater_table($prefix, 'indexer_state') . ' WHERE indexer_id = ?'
-            );
-            $stmt->execute([$indexerId]);
-            $hashConfig = $stmt->fetchColumn();
-            if ($hashConfig === false) {
+            if (!array_key_exists($indexerId, $stateRows)) {
                 return [
                     'action' => 'requires_native',
                     'predicate' => $predicate,
                     'reason' => 'indexer state is missing for ' . $indexerId,
                 ];
             }
+            $hashConfig = $stateRows[$indexerId];
 
             $expectedHashConfig = $encryptor->hash(
                 $encoder->encode($config),
@@ -363,26 +365,22 @@ function se_updater_indexer_predicate(PDO $pdo, string $prefix, ?object $objectM
                 }
                 $expectedTriggers = $subscription->create(false)->getTriggers();
                 foreach ($expectedTriggers as $trigger) {
-                    $stmt = $pdo->prepare(
-                        'SELECT ACTION_STATEMENT FROM information_schema.TRIGGERS '
-                        . 'WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME = ?'
-                    );
-                    $stmt->execute([$trigger->getName()]);
-                    $actualStatement = $stmt->fetchColumn();
-                    if ($actualStatement === false) {
+                    $triggerName = $trigger->getName();
+                    if (!array_key_exists($triggerName, $triggerStatements)) {
                         return [
                             'action' => 'requires_native',
                             'predicate' => $predicate,
-                            'reason' => 'mview trigger is missing: ' . $trigger->getName(),
+                            'reason' => 'mview trigger is missing: ' . $triggerName,
                         ];
                     }
+                    $actualStatement = $triggerStatements[$triggerName];
 
                     foreach (se_updater_trigger_statements($trigger->getStatements()) as $expectedStatement) {
                         if ($expectedStatement !== '' && !str_contains((string)$actualStatement, $expectedStatement)) {
                             return [
                                 'action' => 'requires_native',
                                 'predicate' => $predicate,
-                                'reason' => 'mview trigger statement differs: ' . $trigger->getName(),
+                                'reason' => 'mview trigger statement differs: ' . $triggerName,
                             ];
                         }
                     }

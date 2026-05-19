@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "magento-catalog-inventory-recurring",
+  "handlers": [
+    {
+      "module": "Magento_CatalogInventory",
+      "kind": "schema",
+      "class_name": "Magento\\CatalogInventory\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "catalog inventory external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "cataloginventory_stock_item",
+              "product_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

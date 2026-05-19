@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "magento-weee-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Weee",
+      "kind": "schema",
+      "class_name": "Magento\\Weee\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "WEEE external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "weee_tax",
+              "entity_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -184,6 +184,8 @@ struct RecurringProfileHandler {
     reason: Option<String>,
     #[serde(default)]
     config_fanout_equals: Option<ConfigFanoutPredicate>,
+    #[serde(default)]
+    external_fk_constraints_exist: Option<Vec<ExternalFkPredicateGroup>>,
 }
 
 impl RecurringProfileHandler {
@@ -191,6 +193,29 @@ impl RecurringProfileHandler {
         match self.mode {
             RecurringProfileMode::BridgeExecute => {}
             RecurringProfileMode::CustomerGridFlatCurrent => {}
+            RecurringProfileMode::ExternalFkConstraintsExist => {
+                let Some(groups) = &self.external_fk_constraints_exist else {
+                    return Err(Error::RecurringProfileInvalid {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "external_fk_constraints_exist handler {} must declare external_fk_constraints_exist",
+                            self.class_name
+                        ),
+                    });
+                };
+                if groups.is_empty() {
+                    return Err(Error::RecurringProfileInvalid {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "external_fk_constraints_exist handler {} must declare at least one group",
+                            self.class_name
+                        ),
+                    });
+                }
+                for group in groups {
+                    group.validate(path)?;
+                }
+            }
             RecurringProfileMode::NoRunningCronRows => {}
             RecurringProfileMode::ServicesIdCloudConfigEmpty => {}
             RecurringProfileMode::ThemeRegisteredAndDesignGridCurrent => {}
@@ -236,6 +261,7 @@ impl RecurringProfileHandler {
             fallback_mode: self.fallback_mode,
             reason: self.reason.clone(),
             config_fanout_equals: self.config_fanout_equals.clone(),
+            external_fk_constraints_exist: self.external_fk_constraints_exist.clone(),
             profile: PlannerProfileMetadata {
                 name: profile.name.clone(),
                 path: normalize_path(path),
@@ -243,6 +269,44 @@ impl RecurringProfileHandler {
                 package: profile.package.clone(),
             },
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ExternalFkPredicateGroup {
+    entity: String,
+    relations: Vec<[String; 2]>,
+}
+
+impl ExternalFkPredicateGroup {
+    fn validate(&self, path: &Path) -> Result<()> {
+        if self.entity.trim().is_empty() {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: "external_fk_constraints_exist entity must not be empty".to_string(),
+            });
+        }
+        if self.relations.is_empty() {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: format!(
+                    "external_fk_constraints_exist group {} must declare at least one relation",
+                    self.entity
+                ),
+            });
+        }
+        for relation in &self.relations {
+            if relation[0].trim().is_empty() || relation[1].trim().is_empty() {
+                return Err(Error::RecurringProfileInvalid {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "external_fk_constraints_exist group {} contains an empty relation table or column",
+                        self.entity
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -314,6 +378,8 @@ struct PlannerProfileHandler {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     config_fanout_equals: Option<ConfigFanoutPredicate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external_fk_constraints_exist: Option<Vec<ExternalFkPredicateGroup>>,
     profile: PlannerProfileMetadata,
 }
 
@@ -433,6 +499,48 @@ mod tests {
             RecurringProfileMode::MessageQueuePoisonPillSql
         );
         assert_eq!(handlers[0].profile.name, "magento-message-queue-recurring");
+    }
+
+    #[test]
+    fn external_fk_profile_payload_includes_groups() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_built_in_profile(
+            temp.path(),
+            r#"{
+              "schema_version": 1,
+              "name": "magento-catalog-recurring",
+              "handlers": [{
+                "module": "Magento_Catalog",
+                "kind": "schema",
+                "class_name": "Magento\\Catalog\\Setup\\Recurring",
+                "mode": "external_fk_constraints_exist",
+                "external_fk_constraints_exist": [{
+                  "entity": "Magento\\Catalog\\Api\\Data\\CategoryInterface",
+                  "relations": [["catalog_category_product", "category_id"]]
+                }]
+              }]
+            }"#,
+        );
+
+        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+
+        assert_eq!(handlers.len(), 1);
+        assert_eq!(handlers[0].module, "Magento_Catalog");
+        assert_eq!(
+            handlers[0].mode,
+            RecurringProfileMode::ExternalFkConstraintsExist
+        );
+        assert_eq!(
+            handlers[0]
+                .external_fk_constraints_exist
+                .as_ref()
+                .expect("external FK groups")[0]
+                .relations[0],
+            [
+                "catalog_category_product".to_string(),
+                "category_id".to_string()
+            ]
+        );
     }
 
     fn config_fanout_profile() -> &'static str {

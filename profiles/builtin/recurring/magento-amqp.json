@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-amqp-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Amqp",
+      "kind": "schema",
+      "class_name": "Magento\\Amqp\\Setup\\Recurring",
+      "mode": "no_amqp_topology_resources",
+      "reason": "no AMQP topology resources require native broker installation attempt"
+    }
+  ]
+}

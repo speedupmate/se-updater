@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "name": "magento-sales-sequence-recurring",
+  "handlers": [
+    {
+      "module": "Magento_SalesSequence",
+      "kind": "schema",
+      "class_name": "Magento\\SalesSequence\\Setup\\Recurring",
+      "mode": "sales_sequence_defaults_match",
+      "reason": "default sales sequence metadata rows already match native defaults"
+    },
+    {
+      "module": "Magento_SalesSequence",
+      "kind": "data",
+      "class_name": "Magento\\SalesSequence\\Setup\\RecurringData",
+      "mode": "sales_sequence_defaults_match",
+      "reason": "default sales sequence metadata rows already match native defaults"
+    }
+  ]
+}

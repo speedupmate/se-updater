@@ -192,7 +192,10 @@ impl RecurringProfileHandler {
     fn validate(&self, path: &Path) -> Result<()> {
         match self.mode {
             RecurringProfileMode::BridgeExecute => {}
+            RecurringProfileMode::ConfigurableSampleDataIndexersCurrent => {}
+            RecurringProfileMode::ConfiguredQueuesExist => {}
             RecurringProfileMode::CustomerGridFlatCurrent => {}
+            RecurringProfileMode::DataExporterFeedIndexersScheduled => {}
             RecurringProfileMode::ExternalFkConstraintsExist => {
                 let Some(groups) = &self.external_fk_constraints_exist else {
                     return Err(Error::RecurringProfileInvalid {
@@ -216,7 +219,10 @@ impl RecurringProfileHandler {
                     group.validate(path)?;
                 }
             }
+            RecurringProfileMode::NoAmqpTopologyResources => {}
+            RecurringProfileMode::NoConfigBasedIntegrations => {}
             RecurringProfileMode::NoRunningCronRows => {}
+            RecurringProfileMode::SalesSequenceDefaultsMatch => {}
             RecurringProfileMode::ServicesIdCloudConfigEmpty => {}
             RecurringProfileMode::ThemeRegisteredAndDesignGridCurrent => {}
             RecurringProfileMode::MessageQueuePoisonPillSql => {}

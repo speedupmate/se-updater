@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "name": "magento-catalog-url-rewrite-recurring",
+  "handlers": [
+    {
+      "module": "Magento_CatalogUrlRewrite",
+      "kind": "schema",
+      "class_name": "Magento\\CatalogUrlRewrite\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "catalog URL rewrite external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\CategoryInterface",
+          "relations": [
+            [
+              "catalog_url_rewrite_product_category",
+              "category_id"
+            ]
+          ]
+        },
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "catalog_url_rewrite_product_category",
+              "product_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

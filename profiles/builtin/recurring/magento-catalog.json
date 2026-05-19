@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "magento-catalog-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Catalog",
+      "kind": "schema",
+      "class_name": "Magento\\Catalog\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "catalog category/product external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\CategoryInterface",
+          "relations": [
+            [
+              "catalog_category_product",
+              "category_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

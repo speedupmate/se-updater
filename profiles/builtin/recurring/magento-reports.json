@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "name": "magento-reports-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Reports",
+      "kind": "schema",
+      "class_name": "Magento\\Reports\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "reports external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "report_viewed_product_aggregated_daily",
+              "product_id"
+            ],
+            [
+              "report_viewed_product_aggregated_monthly",
+              "product_id"
+            ],
+            [
+              "report_viewed_product_aggregated_yearly",
+              "product_id"
+            ],
+            [
+              "report_compared_product_index",
+              "product_id"
+            ],
+            [
+              "report_viewed_product_index",
+              "product_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

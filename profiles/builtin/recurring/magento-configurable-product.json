@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "magento-configurable-product-recurring",
+  "handlers": [
+    {
+      "module": "Magento_ConfigurableProduct",
+      "kind": "schema",
+      "class_name": "Magento\\ConfigurableProduct\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "configurable product external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "catalog_product_super_link",
+              "product_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

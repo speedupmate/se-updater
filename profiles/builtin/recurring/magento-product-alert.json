@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "name": "magento-product-alert-recurring",
+  "handlers": [
+    {
+      "module": "Magento_ProductAlert",
+      "kind": "schema",
+      "class_name": "Magento\\ProductAlert\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "product alert external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "product_alert_price",
+              "product_id"
+            ],
+            [
+              "product_alert_stock",
+              "product_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

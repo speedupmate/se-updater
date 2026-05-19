@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "name": "magento-bundle-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Bundle",
+      "kind": "schema",
+      "class_name": "Magento\\Bundle\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "bundle external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "catalog_product_bundle_price_index",
+              "entity_id"
+            ],
+            [
+              "catalog_product_bundle_selection",
+              "product_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

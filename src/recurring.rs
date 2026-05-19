@@ -1078,6 +1078,20 @@ function se_updater_apply_profile_classification(
         $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
         return $classification;
     }
+    if ($mode === 'external_fk_constraints_exist') {
+        $groups = $profileHandler['external_fk_constraints_exist'] ?? null;
+        if (!is_array($groups) || empty($groups)) {
+            return [
+                'action' => 'unknown',
+                'predicate' => 'external_fk_constraints_exist',
+                'reason' => 'external_fk_constraints_exist profile mode requires external_fk_constraints_exist groups',
+                'profile' => se_updater_profile_metadata($profileHandler, $mode),
+            ];
+        }
+        $classification = se_updater_external_fk_predicate($pdo, $prefix, $objectManager, $groups);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
     if ($mode === 'theme_registered_and_design_grid_current') {
         $classification = se_updater_theme_predicate($pdo, $prefix, $root);
         $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
@@ -1101,65 +1115,24 @@ function se_updater_apply_profile_classification(
 }
 
 function se_updater_classify(string $module, string $kind, PDO $pdo, string $prefix, ?object $objectManager, string $root): array {
-    $externalFkPredicates = [
-        'Magento_Catalog' => [[
-            'entity' => \Magento\Catalog\Api\Data\CategoryInterface::class,
-            'relations' => [['catalog_category_product', 'category_id']],
-        ]],
-        'Magento_CatalogInventory' => [[
-            'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-            'relations' => [['cataloginventory_stock_item', 'product_id']],
-        ]],
-        'Magento_Bundle' => [[
-            'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-            'relations' => [
-                ['catalog_product_bundle_price_index', 'entity_id'],
-                ['catalog_product_bundle_selection', 'product_id'],
-            ],
-        ]],
-        'Magento_CatalogUrlRewrite' => [
-            [
-                'entity' => \Magento\Catalog\Api\Data\CategoryInterface::class,
-                'relations' => [['catalog_url_rewrite_product_category', 'category_id']],
-            ],
-            [
-                'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-                'relations' => [['catalog_url_rewrite_product_category', 'product_id']],
-            ],
-        ],
-        'Magento_ConfigurableProduct' => [[
-            'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-            'relations' => [['catalog_product_super_link', 'product_id']],
-        ]],
-        'Magento_Weee' => [[
-            'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-            'relations' => [['weee_tax', 'entity_id']],
-        ]],
-        'Magento_Reports' => [[
-            'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-            'relations' => [
-                ['report_viewed_product_aggregated_daily', 'product_id'],
-                ['report_viewed_product_aggregated_monthly', 'product_id'],
-                ['report_viewed_product_aggregated_yearly', 'product_id'],
-                ['report_compared_product_index', 'product_id'],
-                ['report_viewed_product_index', 'product_id'],
-            ],
-        ]],
-        'Magento_ProductAlert' => [[
-            'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-            'relations' => [
-                ['product_alert_price', 'product_id'],
-                ['product_alert_stock', 'product_id'],
-            ],
-        ]],
-        'Magento_Wishlist' => [[
-            'entity' => \Magento\Catalog\Api\Data\ProductInterface::class,
-            'relations' => [['wishlist_item', 'product_id']],
-        ]],
+    $externalFkModules = [
+        'Magento_Catalog' => true,
+        'Magento_CatalogInventory' => true,
+        'Magento_Bundle' => true,
+        'Magento_CatalogUrlRewrite' => true,
+        'Magento_ConfigurableProduct' => true,
+        'Magento_Weee' => true,
+        'Magento_Reports' => true,
+        'Magento_ProductAlert' => true,
+        'Magento_Wishlist' => true,
     ];
 
-    if ($kind === 'schema' && isset($externalFkPredicates[$module])) {
-        return se_updater_external_fk_predicate($pdo, $prefix, $objectManager, $externalFkPredicates[$module]);
+    if ($kind === 'schema' && isset($externalFkModules[$module])) {
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => $module . ' schema recurring requires a built-in external FK profile contract',
+        ];
     }
 
     if ($module === 'Magento_Amqp' && $kind === 'schema') {
@@ -1474,6 +1447,7 @@ pub enum RecurringProfileMode {
     BridgeExecute,
     ConfigFanoutEquals,
     CustomerGridFlatCurrent,
+    ExternalFkConstraintsExist,
     NoRunningCronRows,
     ServicesIdCloudConfigEmpty,
     ThemeRegisteredAndDesignGridCurrent,

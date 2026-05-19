@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "name": "magento-wishlist-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Wishlist",
+      "kind": "schema",
+      "class_name": "Magento\\Wishlist\\Setup\\Recurring",
+      "mode": "external_fk_constraints_exist",
+      "reason": "wishlist external FK constraints already exist",
+      "external_fk_constraints_exist": [
+        {
+          "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+          "relations": [
+            [
+              "wishlist_item",
+              "product_id"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}

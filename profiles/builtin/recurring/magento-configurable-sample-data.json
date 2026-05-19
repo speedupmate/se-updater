@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-configurable-sample-data-recurring",
+  "handlers": [
+    {
+      "module": "Magento_ConfigurableSampleData",
+      "kind": "data",
+      "class_name": "Magento\\ConfigurableSampleData\\Setup\\RecurringData",
+      "mode": "configurable_sample_data_indexers_current",
+      "reason": "indexers are valid or stale-working and mview views have no backlog"
+    }
+  ]
+}

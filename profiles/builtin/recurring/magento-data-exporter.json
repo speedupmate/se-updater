@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-data-exporter-recurring",
+  "handlers": [
+    {
+      "module": "Magento_DataExporter",
+      "kind": "schema",
+      "class_name": "Magento\\DataExporter\\Setup\\Recurring",
+      "mode": "data_exporter_feed_indexers_scheduled",
+      "reason": "data exporter feed indexers are already scheduled"
+    }
+  ]
+}

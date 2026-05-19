@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-integration-recurring",
+  "handlers": [
+    {
+      "module": "Magento_Integration",
+      "kind": "schema",
+      "class_name": "Magento\\Integration\\Setup\\Recurring",
+      "mode": "no_config_based_integrations",
+      "reason": "no config-based integrations are declared"
+    }
+  ]
+}

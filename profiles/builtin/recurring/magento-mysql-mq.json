@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "name": "magento-mysql-mq-recurring",
+  "handlers": [
+    {
+      "module": "Magento_MysqlMq",
+      "kind": "schema",
+      "class_name": "Magento\\MysqlMq\\Setup\\Recurring",
+      "mode": "configured_queues_exist",
+      "reason": "configured message queues already exist"
+    }
+  ]
+}

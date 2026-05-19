@@ -1002,6 +1002,51 @@ function se_updater_no_running_cron_rows_predicate(PDO $pdo, string $prefix): ar
     ];
 }
 
+function se_updater_configured_queues_predicate(PDO $pdo, string $prefix, ?object $objectManager): array {
+    if (!se_updater_table_exists($pdo, $prefix, 'queue')) {
+        return [
+            'action' => 'requires_native',
+            'predicate' => 'configured_queues_exist',
+            'reason' => 'queue table is missing',
+        ];
+    }
+    if ($objectManager === null) {
+        return [
+            'action' => 'unknown',
+            'predicate' => 'configured_queues_exist',
+            'reason' => 'Magento object manager unavailable for queue config lookup',
+        ];
+    }
+    try {
+        $queueConfig = $objectManager->get(\Magento\Framework\MessageQueue\Topology\ConfigInterface::class);
+        $configured = [];
+        foreach ($queueConfig->getQueues() as $queue) {
+            $configured[] = $queue->getName();
+        }
+        $configured = array_values(array_unique($configured));
+        $existing = $pdo->query('SELECT name FROM ' . se_updater_table($prefix, 'queue'))->fetchAll(PDO::FETCH_COLUMN);
+        $missing = array_values(array_diff($configured, $existing));
+        if (!empty($missing)) {
+            return [
+                'action' => 'requires_native',
+                'predicate' => 'configured_queues_exist',
+                'reason' => 'missing queue rows: ' . implode(', ', array_slice($missing, 0, 10)),
+            ];
+        }
+        return [
+            'action' => 'predicate_skip',
+            'predicate' => 'configured_queues_exist',
+            'reason' => count($configured) . ' configured queues already exist',
+        ];
+    } catch (Throwable $e) {
+        return [
+            'action' => 'unknown',
+            'predicate' => 'configured_queues_exist',
+            'reason' => 'queue config predicate failed: ' . $e->getMessage(),
+        ];
+    }
+}
+
 function se_updater_services_id_cloud_config_predicate(?object $objectManager): array {
     if ($objectManager === null) {
         return [
@@ -1092,6 +1137,36 @@ function se_updater_apply_profile_classification(
         $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
         return $classification;
     }
+    if ($mode === 'no_amqp_topology_resources') {
+        $classification = se_updater_amqp_topology_predicate($objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'no_config_based_integrations') {
+        $classification = se_updater_integration_predicate($objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'sales_sequence_defaults_match') {
+        $classification = se_updater_sales_sequence_predicate($pdo, $prefix, $objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'data_exporter_feed_indexers_scheduled') {
+        $classification = se_updater_data_exporter_predicate($objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'configured_queues_exist') {
+        $classification = se_updater_configured_queues_predicate($pdo, $prefix, $objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'configurable_sample_data_indexers_current') {
+        $classification = se_updater_configurable_sample_data_predicate($objectManager);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
     if ($mode === 'theme_registered_and_design_grid_current') {
         $classification = se_updater_theme_predicate($pdo, $prefix, $root);
         $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
@@ -1136,7 +1211,11 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_Amqp' && $kind === 'schema') {
-        return se_updater_amqp_topology_predicate($objectManager);
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_Amqp schema recurring requires a built-in profile contract',
+        ];
     }
 
     if ($module === 'Magento_Theme' && $kind === 'data') {
@@ -1152,15 +1231,27 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_Integration' && $kind === 'schema') {
-        return se_updater_integration_predicate($objectManager);
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_Integration schema recurring requires a built-in profile contract',
+        ];
     }
 
     if ($module === 'Magento_SalesSequence' && ($kind === 'schema' || $kind === 'data')) {
-        return se_updater_sales_sequence_predicate($pdo, $prefix, $objectManager);
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_SalesSequence recurring requires a built-in profile contract',
+        ];
     }
 
     if ($module === 'Magento_DataExporter' && $kind === 'schema') {
-        return se_updater_data_exporter_predicate($objectManager);
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_DataExporter schema recurring requires a built-in profile contract',
+        ];
     }
 
     if ($module === 'Magento_MessageQueue' && $kind === 'schema') {
@@ -1172,7 +1263,11 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_ConfigurableSampleData' && $kind === 'data') {
-        return se_updater_configurable_sample_data_predicate($objectManager);
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_ConfigurableSampleData data recurring requires a built-in profile contract',
+        ];
     }
 
     if ($module === 'Magento_Customer' && $kind === 'data') {
@@ -1192,48 +1287,11 @@ function se_updater_classify(string $module, string $kind, PDO $pdo, string $pre
     }
 
     if ($module === 'Magento_MysqlMq' && $kind === 'schema') {
-        if (!se_updater_table_exists($pdo, $prefix, 'queue')) {
-            return [
-                'action' => 'requires_native',
-                'predicate' => 'configured_queues_exist',
-                'reason' => 'queue table is missing',
-            ];
-        }
-        if ($objectManager === null) {
-            return [
-                'action' => 'unknown',
-                'predicate' => 'configured_queues_exist',
-                'reason' => 'Magento object manager unavailable for queue config lookup',
-            ];
-        }
-        try {
-            $queueConfig = $objectManager->get(\Magento\Framework\MessageQueue\Topology\ConfigInterface::class);
-            $configured = [];
-            foreach ($queueConfig->getQueues() as $queue) {
-                $configured[] = $queue->getName();
-            }
-            $configured = array_values(array_unique($configured));
-            $existing = $pdo->query('SELECT name FROM ' . se_updater_table($prefix, 'queue'))->fetchAll(PDO::FETCH_COLUMN);
-            $missing = array_values(array_diff($configured, $existing));
-            if (!empty($missing)) {
-                return [
-                    'action' => 'requires_native',
-                    'predicate' => 'configured_queues_exist',
-                    'reason' => 'missing queue rows: ' . implode(', ', array_slice($missing, 0, 10)),
-                ];
-            }
-            return [
-                'action' => 'predicate_skip',
-                'predicate' => 'configured_queues_exist',
-                'reason' => count($configured) . ' configured queues already exist',
-            ];
-        } catch (Throwable $e) {
-            return [
-                'action' => 'unknown',
-                'predicate' => 'configured_queues_exist',
-                'reason' => 'queue config predicate failed: ' . $e->getMessage(),
-            ];
-        }
+        return [
+            'action' => 'unknown',
+            'predicate' => null,
+            'reason' => 'Magento_MysqlMq schema recurring requires a built-in profile contract',
+        ];
     }
 
     if ($module === 'Magento_ServicesId' && $kind === 'data') {
@@ -1446,9 +1504,15 @@ pub struct RecurringProfilePackage {
 pub enum RecurringProfileMode {
     BridgeExecute,
     ConfigFanoutEquals,
+    ConfigurableSampleDataIndexersCurrent,
+    ConfiguredQueuesExist,
     CustomerGridFlatCurrent,
+    DataExporterFeedIndexersScheduled,
     ExternalFkConstraintsExist,
+    NoAmqpTopologyResources,
+    NoConfigBasedIntegrations,
     NoRunningCronRows,
+    SalesSequenceDefaultsMatch,
     ServicesIdCloudConfigEmpty,
     ThemeRegisteredAndDesignGridCurrent,
     MessageQueuePoisonPillSql,

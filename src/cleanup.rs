@@ -1,5 +1,7 @@
 use crate::error::{Error, Result};
 use crate::util::normalize_path;
+use serde::Deserialize;
+use serde_json::Value;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -63,7 +65,187 @@ enum CacheMaintenanceAttempt {
     Unsupported,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct CacheEnvInspection {
+    redis_extension_loaded: bool,
+    frontends: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RedisEndpoint {
+    server: String,
+    port: i64,
+    database: i64,
+    password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RedisCacheMaintenanceEligibility {
+    Eligible,
+    Unsupported(String),
+}
+
+fn inspect_cache_env(root: &Path) -> Option<CacheEnvInspection> {
+    let script = r#"
+$envPath = 'app/etc/env.php';
+if (!is_file($envPath)) {
+    echo json_encode(['redis_extension_loaded' => false, 'frontends' => null]);
+    exit(0);
+}
+$env = require $envPath;
+echo json_encode([
+    'redis_extension_loaded' => extension_loaded('redis') && class_exists('Redis'),
+    'frontends' => $env['cache']['frontend'] ?? [],
+], JSON_UNESCAPED_SLASHES);
+"#;
+
+    let output = Command::new("php")
+        .arg("-r")
+        .arg(script)
+        .current_dir(root)
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+fn redis_cache_maintenance_eligibility(
+    inspection: &CacheEnvInspection,
+) -> RedisCacheMaintenanceEligibility {
+    if !inspection.redis_extension_loaded {
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "php redis extension is unavailable".to_string(),
+        );
+    }
+
+    let Some(frontends) = inspection.frontends.as_object() else {
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "cache frontend config is not an object".to_string(),
+        );
+    };
+
+    let unsupported = frontends
+        .keys()
+        .filter(|name| name.as_str() != "default" && name.as_str() != "page_cache")
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        return RedisCacheMaintenanceEligibility::Unsupported(format!(
+            "unsupported cache frontends: {}",
+            unsupported.join(", ")
+        ));
+    }
+
+    let Some(default_frontend) = frontends.get("default") else {
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "missing default cache frontend".to_string(),
+        );
+    };
+    if !is_redis_frontend(default_frontend) {
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "default frontend is not redis".to_string(),
+        );
+    }
+    let default_endpoint = match redis_endpoint(default_frontend) {
+        Ok(endpoint) => endpoint,
+        Err(message) => return RedisCacheMaintenanceEligibility::Unsupported(message),
+    };
+
+    let Some(page_frontend) = frontends.get("page_cache") else {
+        return RedisCacheMaintenanceEligibility::Eligible;
+    };
+    if !is_redis_frontend(page_frontend) {
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "page_cache frontend is not redis".to_string(),
+        );
+    }
+    let page_endpoint = match redis_endpoint(page_frontend) {
+        Ok(endpoint) => endpoint,
+        Err(message) => return RedisCacheMaintenanceEligibility::Unsupported(message),
+    };
+    if default_endpoint != page_endpoint && page_id_prefix(page_frontend).is_err() {
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "missing or unsafe page_cache id_prefix".to_string(),
+        );
+    }
+
+    RedisCacheMaintenanceEligibility::Eligible
+}
+
+fn is_redis_frontend(frontend: &Value) -> bool {
+    let backend = frontend
+        .get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    backend == "Magento\\Framework\\Cache\\Backend\\Redis" || backend == "Cm_Cache_Backend_Redis"
+}
+
+fn redis_endpoint(frontend: &Value) -> std::result::Result<RedisEndpoint, String> {
+    let Some(options) = frontend.get("backend_options").and_then(Value::as_object) else {
+        return Err("backend_options is not an object".to_string());
+    };
+    let server = options
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if server.is_empty() {
+        return Err("missing redis server".to_string());
+    }
+    let port = option_i64(options, "port", 6379);
+    let database = option_i64(options, "database", 0);
+    let password = options
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    Ok(RedisEndpoint {
+        server,
+        port,
+        database,
+        password,
+    })
+}
+
+fn option_i64(options: &serde_json::Map<String, Value>, key: &str, default: i64) -> i64 {
+    match options.get(key) {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(default),
+        Some(Value::String(value)) => value.parse::<i64>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+fn page_id_prefix(frontend: &Value) -> std::result::Result<&str, String> {
+    let prefix = frontend
+        .get("id_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if prefix.is_empty()
+        || !prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        return Err("missing or unsafe id_prefix".to_string());
+    }
+    Ok(prefix)
+}
+
 fn try_fast_redis_cache_maintenance(root: &Path) -> Result<CacheMaintenanceAttempt> {
+    let Some(inspection) = inspect_cache_env(root) else {
+        return Ok(CacheMaintenanceAttempt::Unsupported);
+    };
+    if !matches!(
+        redis_cache_maintenance_eligibility(&inspection),
+        RedisCacheMaintenanceEligibility::Eligible
+    ) {
+        return Ok(CacheMaintenanceAttempt::Unsupported);
+    }
+
     let script = r#"
 const SE_UPDATER_UNSUPPORTED = 20;
 const SE_UPDATER_FAILED = 21;
@@ -327,6 +509,7 @@ fn ensure_trailing_slash(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn cleanup_removes_non_hidden_direct_children_and_reports_paths() {
@@ -357,5 +540,156 @@ mod tests {
             .messages
             .iter()
             .any(|message| message.ends_with("/generated/code/Vendor")));
+    }
+
+    #[test]
+    fn redis_cache_eligibility_accepts_valid_default_and_page_cache() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_"),
+            "page_cache": redis_frontend("1", "b31_")
+        }));
+
+        assert_eq!(
+            redis_cache_maintenance_eligibility(&inspection),
+            RedisCacheMaintenanceEligibility::Eligible
+        );
+    }
+
+    #[test]
+    fn redis_cache_eligibility_accepts_same_db_page_cache_without_prefix() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_"),
+            "page_cache": redis_frontend("0", "")
+        }));
+
+        assert_eq!(
+            redis_cache_maintenance_eligibility(&inspection),
+            RedisCacheMaintenanceEligibility::Eligible
+        );
+    }
+
+    #[test]
+    fn redis_cache_eligibility_accepts_passworded_redis_topology() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend_with_password("0", "b31_", "secret"),
+            "page_cache": redis_frontend_with_password("1", "b31_", "secret")
+        }));
+
+        assert_eq!(
+            redis_cache_maintenance_eligibility(&inspection),
+            RedisCacheMaintenanceEligibility::Eligible
+        );
+    }
+
+    #[test]
+    fn redis_cache_eligibility_rejects_missing_separate_page_cache_prefix() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_"),
+            "page_cache": redis_frontend("1", "")
+        }));
+
+        assert_unsupported_contains(&inspection, "unsafe page_cache id_prefix");
+    }
+
+    #[test]
+    fn redis_cache_eligibility_rejects_missing_redis_extension() {
+        let mut inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_")
+        }));
+        inspection.redis_extension_loaded = false;
+
+        assert_unsupported_contains(&inspection, "redis extension");
+    }
+
+    #[test]
+    fn redis_cache_eligibility_rejects_non_redis_default() {
+        let inspection = cache_inspection(json!({
+            "default": {
+                "backend": "Magento\\Framework\\Cache\\Backend\\File",
+                "backend_options": {}
+            }
+        }));
+
+        assert_unsupported_contains(&inspection, "default frontend is not redis");
+    }
+
+    #[test]
+    fn redis_cache_eligibility_rejects_extra_frontends() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_"),
+            "page_cache": redis_frontend("1", "b31_"),
+            "custom": redis_frontend("2", "b31_")
+        }));
+
+        assert_unsupported_contains(&inspection, "unsupported cache frontends: custom");
+    }
+
+    #[test]
+    fn redis_cache_eligibility_rejects_non_redis_page_cache() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_"),
+            "page_cache": {
+                "backend": "Magento\\Framework\\Cache\\Backend\\File",
+                "backend_options": {}
+            }
+        }));
+
+        assert_unsupported_contains(&inspection, "page_cache frontend is not redis");
+    }
+
+    #[test]
+    fn redis_cache_eligibility_rejects_unsafe_separate_page_cache_prefix() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_"),
+            "page_cache": redis_frontend("1", "../bad")
+        }));
+
+        assert_unsupported_contains(&inspection, "unsafe page_cache id_prefix");
+    }
+
+    #[test]
+    fn redis_endpoint_parses_php_string_numbers() {
+        let endpoint = redis_endpoint(&redis_frontend("12", "b31_")).expect("endpoint");
+
+        assert_eq!(endpoint.database, 12);
+        assert_eq!(endpoint.port, 6379);
+    }
+
+    fn cache_inspection(frontends: Value) -> CacheEnvInspection {
+        CacheEnvInspection {
+            redis_extension_loaded: true,
+            frontends,
+        }
+    }
+
+    fn redis_frontend(database: &str, id_prefix: &str) -> Value {
+        redis_frontend_with_password(database, id_prefix, "")
+    }
+
+    fn redis_frontend_with_password(database: &str, id_prefix: &str, password: &str) -> Value {
+        json!({
+            "backend": "Magento\\Framework\\Cache\\Backend\\Redis",
+            "id_prefix": id_prefix,
+            "backend_options": {
+                "server": "/var/run/redis/redis.sock",
+                "database": database,
+                "port": "6379",
+                "password": password
+            }
+        })
+    }
+
+    fn assert_unsupported_contains(inspection: &CacheEnvInspection, expected: &str) {
+        match redis_cache_maintenance_eligibility(inspection) {
+            RedisCacheMaintenanceEligibility::Unsupported(message) => {
+                assert!(
+                    message.contains(expected),
+                    "expected unsupported reason containing {expected:?}, got {message:?}"
+                );
+            }
+            RedisCacheMaintenanceEligibility::Eligible => {
+                panic!("expected unsupported cache maintenance eligibility")
+            }
+        }
     }
 }

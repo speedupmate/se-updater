@@ -294,7 +294,7 @@ pub fn recurring_setup_required(mut decision: Decision) -> Decision {
     decision
 }
 
-fn diff_manifests(previous: &Manifest, current: &Manifest) -> ManifestDiff {
+pub fn diff_manifests(previous: &Manifest, current: &Manifest) -> ManifestDiff {
     let previous_entries = entry_map(&previous.entries);
     let current_entries = entry_map(&current.entries);
 

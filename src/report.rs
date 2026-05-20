@@ -5,7 +5,7 @@ use crate::recurring_runtime::RecurringRuntimeState;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
 
-pub const REPORT_SCHEMA_VERSION: u32 = 2;
+pub const REPORT_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +42,7 @@ pub struct RunReport {
     pub monitor: bool,
     pub force_native: bool,
     pub keep_generated: bool,
+    pub allow_selective: bool,
     pub lock_path: Option<String>,
     pub native_command: Vec<String>,
     pub native_executed: bool,
@@ -68,6 +69,7 @@ impl RunReport {
         monitor: bool,
         force_native: bool,
         keep_generated: bool,
+        allow_selective: bool,
         lock_path: Option<String>,
         native_command: Vec<String>,
         decision: Decision,
@@ -82,6 +84,7 @@ impl RunReport {
             monitor,
             force_native,
             keep_generated,
+            allow_selective,
             lock_path,
             native_command,
             native_executed: false,

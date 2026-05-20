@@ -1,0 +1,504 @@
+use crate::decision::{diff_manifests, ManifestDiff};
+use crate::manifest::{Manifest, ManifestEntry, ManifestEntryKind};
+use crate::state::State;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const CHANGED_PLAN_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangedPlan {
+    pub schema_version: u32,
+    pub status: ChangedPlanStatus,
+    pub recommendation: ChangedPlanRecommendation,
+    pub current_manifest_hash: String,
+    pub state_manifest_hash: Option<String>,
+    pub file_manifest_match: Option<bool>,
+    pub diff: ManifestDiff,
+    pub global_changes: Vec<ChangedInput>,
+    pub modules: Vec<ChangedModule>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedPlanStatus {
+    NoBaseline,
+    Clean,
+    Changed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedPlanRecommendation {
+    NoAction,
+    NativeFallback,
+    CandidateSelectiveFastPath,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangedModule {
+    pub module: String,
+    pub root: String,
+    pub classification: ChangedModuleClassification,
+    pub recommendation: ChangedModuleRecommendation,
+    pub changes: Vec<ChangedInput>,
+    pub blockers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedModuleRecommendation {
+    NativeFallback,
+    CandidateMetadataOnlyFastPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedModuleClassification {
+    MetadataOnlyNewModule,
+    ModuleRemoved,
+    SetupChanged,
+    DeclarativeSchemaChanged,
+    ModuleDeclarationChanged,
+    RegistrationChanged,
+    Mixed,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangedInput {
+    pub path: String,
+    pub change: ChangedInputChange,
+    pub kind: Option<ManifestEntryKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangedInputChange {
+    Added,
+    Changed,
+    Removed,
+    MissingRequiredAdded,
+    MissingRequiredRemoved,
+}
+
+#[derive(Debug, Clone)]
+struct GroupedModuleChange {
+    module: String,
+    root: String,
+    changes: Vec<ChangedInput>,
+}
+
+pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>) -> ChangedPlan {
+    let Some(state) = state else {
+        return ChangedPlan {
+            schema_version: CHANGED_PLAN_SCHEMA_VERSION,
+            status: ChangedPlanStatus::NoBaseline,
+            recommendation: ChangedPlanRecommendation::NativeFallback,
+            current_manifest_hash: current.manifest_hash.clone(),
+            state_manifest_hash: None,
+            file_manifest_match: None,
+            diff: ManifestDiff::default(),
+            global_changes: Vec::new(),
+            modules: Vec::new(),
+        };
+    };
+
+    let previous = &state.last_success_manifest;
+    let diff = diff_manifests(previous, current);
+    let file_manifest_match = previous.manifest_hash == current.manifest_hash;
+    if file_manifest_match && diff.is_empty() {
+        return ChangedPlan {
+            schema_version: CHANGED_PLAN_SCHEMA_VERSION,
+            status: ChangedPlanStatus::Clean,
+            recommendation: ChangedPlanRecommendation::NoAction,
+            current_manifest_hash: current.manifest_hash.clone(),
+            state_manifest_hash: Some(previous.manifest_hash.clone()),
+            file_manifest_match: Some(true),
+            diff,
+            global_changes: Vec::new(),
+            modules: Vec::new(),
+        };
+    }
+
+    let previous_entries = entry_map(&previous.entries);
+    let current_entries = entry_map(&current.entries);
+    let mut modules = BTreeMap::<String, GroupedModuleChange>::new();
+    let mut global_changes = Vec::new();
+
+    collect_paths(
+        &diff.added,
+        ChangedInputChange::Added,
+        root,
+        &previous_entries,
+        &current_entries,
+        &mut modules,
+        &mut global_changes,
+    );
+    collect_paths(
+        &diff.changed,
+        ChangedInputChange::Changed,
+        root,
+        &previous_entries,
+        &current_entries,
+        &mut modules,
+        &mut global_changes,
+    );
+    collect_paths(
+        &diff.removed,
+        ChangedInputChange::Removed,
+        root,
+        &previous_entries,
+        &current_entries,
+        &mut modules,
+        &mut global_changes,
+    );
+
+    global_changes.extend(diff.missing_required_added.iter().map(|path| ChangedInput {
+        path: path.clone(),
+        change: ChangedInputChange::MissingRequiredAdded,
+        kind: None,
+    }));
+    global_changes.extend(
+        diff.missing_required_removed
+            .iter()
+            .map(|path| ChangedInput {
+                path: path.clone(),
+                change: ChangedInputChange::MissingRequiredRemoved,
+                kind: None,
+            }),
+    );
+
+    let modules = modules
+        .into_values()
+        .map(classify_module_change)
+        .collect::<Vec<_>>();
+    let recommendation = if modules.iter().all(|module| {
+        module.recommendation == ChangedModuleRecommendation::CandidateMetadataOnlyFastPath
+    }) && global_changes.is_empty()
+    {
+        ChangedPlanRecommendation::CandidateSelectiveFastPath
+    } else {
+        ChangedPlanRecommendation::NativeFallback
+    };
+
+    ChangedPlan {
+        schema_version: CHANGED_PLAN_SCHEMA_VERSION,
+        status: ChangedPlanStatus::Changed,
+        recommendation,
+        current_manifest_hash: current.manifest_hash.clone(),
+        state_manifest_hash: Some(previous.manifest_hash.clone()),
+        file_manifest_match: Some(false),
+        diff,
+        global_changes,
+        modules,
+    }
+}
+
+fn collect_paths(
+    paths: &[String],
+    change: ChangedInputChange,
+    root: &Path,
+    previous_entries: &BTreeMap<String, &ManifestEntry>,
+    current_entries: &BTreeMap<String, &ManifestEntry>,
+    modules: &mut BTreeMap<String, GroupedModuleChange>,
+    global_changes: &mut Vec<ChangedInput>,
+) {
+    for path in paths {
+        let kind = current_entries
+            .get(path)
+            .or_else(|| previous_entries.get(path))
+            .map(|entry| entry.kind);
+        let input = ChangedInput {
+            path: path.clone(),
+            change,
+            kind,
+        };
+
+        let Some(module_ref) = module_ref_for_path(root, path) else {
+            global_changes.push(input);
+            continue;
+        };
+
+        modules
+            .entry(module_ref.root.clone())
+            .or_insert_with(|| GroupedModuleChange {
+                module: module_ref.module,
+                root: module_ref.root,
+                changes: Vec::new(),
+            })
+            .changes
+            .push(input);
+    }
+}
+
+fn classify_module_change(group: GroupedModuleChange) -> ChangedModule {
+    let mut blockers = Vec::new();
+    let changes = group.changes;
+    let classification = classify_inputs(&changes);
+    let recommendation = match classification {
+        ChangedModuleClassification::MetadataOnlyNewModule => {
+            ChangedModuleRecommendation::CandidateMetadataOnlyFastPath
+        }
+        ChangedModuleClassification::SetupChanged => {
+            blockers.push(
+                "setup PHP changed or was added; arbitrary setup code requires native or a profile"
+                    .to_string(),
+            );
+            ChangedModuleRecommendation::NativeFallback
+        }
+        ChangedModuleClassification::DeclarativeSchemaChanged => {
+            blockers.push(
+                "declarative schema changed; global schema diff execution is not implemented"
+                    .to_string(),
+            );
+            ChangedModuleRecommendation::NativeFallback
+        }
+        ChangedModuleClassification::ModuleRemoved => {
+            blockers.push("module removal requires native fallback".to_string());
+            ChangedModuleRecommendation::NativeFallback
+        }
+        ChangedModuleClassification::ModuleDeclarationChanged => {
+            blockers.push("existing module declaration changed; metadata-only executor only supports new modules".to_string());
+            ChangedModuleRecommendation::NativeFallback
+        }
+        ChangedModuleClassification::RegistrationChanged => {
+            blockers.push("existing module registration changed; metadata-only executor only supports new modules".to_string());
+            ChangedModuleRecommendation::NativeFallback
+        }
+        ChangedModuleClassification::Mixed | ChangedModuleClassification::Unknown => {
+            blockers
+                .push("mixed or unknown setup input changes require native fallback".to_string());
+            ChangedModuleRecommendation::NativeFallback
+        }
+    };
+
+    ChangedModule {
+        module: group.module,
+        root: group.root,
+        classification,
+        recommendation,
+        changes,
+        blockers,
+    }
+}
+
+fn classify_inputs(changes: &[ChangedInput]) -> ChangedModuleClassification {
+    if changes
+        .iter()
+        .any(|input| input.change == ChangedInputChange::Removed)
+    {
+        return ChangedModuleClassification::ModuleRemoved;
+    }
+    if changes
+        .iter()
+        .any(|input| input.kind == Some(ManifestEntryKind::SetupPhp))
+    {
+        return ChangedModuleClassification::SetupChanged;
+    }
+    if changes.iter().any(|input| {
+        matches!(
+            input.kind,
+            Some(ManifestEntryKind::DeclarativeSchema)
+                | Some(ManifestEntryKind::DeclarativeSchemaWhitelist)
+        )
+    }) {
+        return ChangedModuleClassification::DeclarativeSchemaChanged;
+    }
+
+    let all_added = changes
+        .iter()
+        .all(|input| input.change == ChangedInputChange::Added);
+    let kinds = changes
+        .iter()
+        .filter_map(|input| input.kind)
+        .collect::<Vec<_>>();
+    let metadata_only = kinds.iter().all(|kind| {
+        matches!(
+            kind,
+            ManifestEntryKind::ModuleRegistration | ManifestEntryKind::ModuleDeclaration
+        )
+    });
+    if all_added && metadata_only && kinds.contains(&ManifestEntryKind::ModuleRegistration) {
+        return ChangedModuleClassification::MetadataOnlyNewModule;
+    }
+
+    if changes
+        .iter()
+        .any(|input| input.kind == Some(ManifestEntryKind::ModuleDeclaration))
+    {
+        return ChangedModuleClassification::ModuleDeclarationChanged;
+    }
+    if changes
+        .iter()
+        .any(|input| input.kind == Some(ManifestEntryKind::ModuleRegistration))
+    {
+        return ChangedModuleClassification::RegistrationChanged;
+    }
+
+    ChangedModuleClassification::Unknown
+}
+
+#[derive(Debug, Clone)]
+struct ModuleRef {
+    module: String,
+    root: String,
+}
+
+fn module_ref_for_path(root: &Path, path: &str) -> Option<ModuleRef> {
+    let root_path = module_root_for_path(path)?;
+    let module =
+        module_name_for_root(root, &root_path).unwrap_or_else(|| fallback_module_name(&root_path));
+    Some(ModuleRef {
+        module,
+        root: root_path,
+    })
+}
+
+fn module_root_for_path(path: &str) -> Option<String> {
+    for suffix in [
+        "/registration.php",
+        "/etc/module.xml",
+        "/etc/db_schema.xml",
+        "/etc/db_schema_whitelist.json",
+    ] {
+        if let Some(root) = path.strip_suffix(suffix) {
+            return Some(root.to_string());
+        }
+    }
+
+    path.find("/Setup/").map(|index| path[..index].to_string())
+}
+
+fn module_name_for_root(root: &Path, module_root: &str) -> Option<String> {
+    let module_xml = root.join(module_root).join("etc/module.xml");
+    let xml = std::fs::read_to_string(module_xml).ok()?;
+    let marker = "<module name=\"";
+    let start = xml.find(marker)? + marker.len();
+    let end = xml[start..].find('"')? + start;
+    Some(xml[start..end].to_string())
+}
+
+fn fallback_module_name(module_root: &str) -> String {
+    let parts = module_root.split('/').collect::<Vec<_>>();
+    if parts.len() >= 4 && parts[0] == "app" && parts[1] == "code" {
+        return format!("{}_{}", parts[2], parts[3]);
+    }
+    parts.last().copied().unwrap_or("unknown").replace('-', "_")
+}
+
+fn entry_map(entries: &[ManifestEntry]) -> BTreeMap<String, &ManifestEntry> {
+    entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{ManifestStats, MANIFEST_SCHEMA_VERSION};
+
+    #[test]
+    fn classifies_metadata_only_new_module_as_selective_candidate() {
+        let previous = manifest("old", vec![]);
+        let current = manifest(
+            "new",
+            vec![
+                entry(
+                    "app/code/Acme/Foo/registration.php",
+                    ManifestEntryKind::ModuleRegistration,
+                ),
+                entry(
+                    "app/code/Acme/Foo/etc/module.xml",
+                    ManifestEntryKind::ModuleDeclaration,
+                ),
+            ],
+        );
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(Path::new("/tmp/magento"), &current, Some(&state));
+
+        assert_eq!(plan.status, ChangedPlanStatus::Changed);
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::CandidateSelectiveFastPath
+        );
+        assert_eq!(plan.modules.len(), 1);
+        assert_eq!(plan.modules[0].module, "Acme_Foo");
+        assert_eq!(
+            plan.modules[0].classification,
+            ChangedModuleClassification::MetadataOnlyNewModule
+        );
+    }
+
+    #[test]
+    fn setup_php_change_forces_native_recommendation() {
+        let previous = manifest("old", vec![]);
+        let current = manifest(
+            "new",
+            vec![entry(
+                "app/code/Acme/Foo/Setup/Patch/Data/AddThing.php",
+                ManifestEntryKind::SetupPhp,
+            )],
+        );
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(Path::new("/tmp/magento"), &current, Some(&state));
+
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+        assert_eq!(
+            plan.modules[0].classification,
+            ChangedModuleClassification::SetupChanged
+        );
+        assert!(!plan.modules[0].blockers.is_empty());
+    }
+
+    #[test]
+    fn clean_manifest_reports_no_action() {
+        let current = manifest(
+            "same",
+            vec![entry(
+                "app/code/Acme/Foo/registration.php",
+                ManifestEntryKind::ModuleRegistration,
+            )],
+        );
+        let state = State::new(current.clone(), None);
+
+        let plan = build_changed_plan(Path::new("/tmp/magento"), &current, Some(&state));
+
+        assert_eq!(plan.status, ChangedPlanStatus::Clean);
+        assert_eq!(plan.recommendation, ChangedPlanRecommendation::NoAction);
+        assert!(plan.modules.is_empty());
+    }
+
+    fn manifest(hash: &str, entries: Vec<ManifestEntry>) -> Manifest {
+        Manifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            generated_at_unix: 0,
+            root: "/tmp/magento".to_string(),
+            manifest_hash: hash.to_string(),
+            entries,
+            missing_required: Vec::new(),
+            stats: ManifestStats {
+                entries: 0,
+                missing_required: 0,
+                bytes_hashed: 0,
+            },
+        }
+    }
+
+    fn entry(path: &str, kind: ManifestEntryKind) -> ManifestEntry {
+        ManifestEntry {
+            path: path.to_string(),
+            kind,
+            size: 1,
+            blake3: format!("hash-{path}"),
+        }
+    }
+}

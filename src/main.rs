@@ -1,3 +1,4 @@
+mod changed_plan;
 mod cleanup;
 mod db;
 mod decision;
@@ -15,6 +16,7 @@ mod rollout;
 mod state;
 mod util;
 
+use changed_plan::{build_changed_plan, ChangedPlan};
 use clap::{Args, Parser, Subcommand};
 use cleanup::run_skip_side_effects;
 use db::DbState;
@@ -55,6 +57,7 @@ struct Cli {
 enum Commands {
     Manifest(OutputCommand),
     DbState(OutputCommand),
+    ChangedPlan(ChangedPlanCommand),
     Status(StatusCommand),
     Explain(StatusCommand),
     Upgrade(UpgradeCommand),
@@ -73,6 +76,12 @@ struct OutputCommand {
 
 #[derive(Debug, Args)]
 struct StatusCommand {
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ChangedPlanCommand {
     #[arg(long)]
     json: bool,
 }
@@ -102,6 +111,9 @@ struct UpgradeCommand {
 
     #[arg(long)]
     dry_run: bool,
+
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    allow_selective: bool,
 
     #[arg(last = true)]
     native_args: Vec<String>,
@@ -150,6 +162,7 @@ struct RunConfig {
     force_native: bool,
     explain: bool,
     dry_run: bool,
+    allow_selective: bool,
     native_args: Vec<String>,
 }
 
@@ -172,6 +185,17 @@ fn run() -> Result<()> {
         Commands::DbState(command) => {
             let db_state = db::read_db_state(&root)?;
             print_json(&db_state, command.compact)?;
+        }
+        Commands::ChangedPlan(command) => {
+            let manifest = build_manifest(&root)?;
+            let (state, state_error) = load_state_for_decision(&root);
+            let plan = build_changed_plan(&root, &manifest, state.as_ref());
+            if command.json {
+                print_json(&plan, false)?;
+            } else {
+                print_changed_plan(&plan);
+                print_state_error(state_error.as_deref());
+            }
         }
         Commands::Status(command) => {
             let manifest = build_manifest(&root)?;
@@ -229,6 +253,7 @@ fn run() -> Result<()> {
                 force_native: command.force_native,
                 explain: command.explain,
                 dry_run: command.dry_run,
+                allow_selective: command.allow_selective,
                 native_args: command.native_args,
             },
         )?,
@@ -241,6 +266,7 @@ fn run() -> Result<()> {
                 force_native: true,
                 explain: command.explain,
                 dry_run: command.dry_run,
+                allow_selective: false,
                 native_args: command.native_args,
             },
         )?,
@@ -335,6 +361,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         config.monitor,
         config.force_native,
         config.keep_generated,
+        config.allow_selective,
         lock_path,
         native_command,
         decision.clone(),
@@ -915,6 +942,55 @@ fn print_json<T: serde::Serialize>(value: &T, compact: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(value)?);
     }
     Ok(())
+}
+
+fn print_changed_plan(plan: &ChangedPlan) {
+    println!("status: {:?}", plan.status);
+    println!("recommendation: {:?}", plan.recommendation);
+    println!("current_manifest_hash: {}", plan.current_manifest_hash);
+    if let Some(hash) = &plan.state_manifest_hash {
+        println!("state_manifest_hash: {hash}");
+    }
+    if let Some(match_value) = plan.file_manifest_match {
+        println!("file_manifest_match: {match_value}");
+    }
+
+    if plan.global_changes.is_empty() {
+        println!("global_changes: none");
+    } else {
+        println!("global_changes:");
+        for input in &plan.global_changes {
+            println!("  - {:?} {:?}: {}", input.change, input.kind, input.path);
+        }
+    }
+
+    if plan.modules.is_empty() {
+        println!("modules: none");
+        return;
+    }
+
+    println!("modules:");
+    for module in &plan.modules {
+        println!("  - module: {}", module.module);
+        println!("    root: {}", module.root);
+        println!("    classification: {:?}", module.classification);
+        println!("    recommendation: {:?}", module.recommendation);
+        if module.blockers.is_empty() {
+            println!("    blockers: none");
+        } else {
+            println!("    blockers:");
+            for blocker in &module.blockers {
+                println!("      - {blocker}");
+            }
+        }
+        println!("    changes:");
+        for input in &module.changes {
+            println!(
+                "      - {:?} {:?}: {}",
+                input.change, input.kind, input.path
+            );
+        }
+    }
 }
 
 fn print_decision(decision: &Decision) {

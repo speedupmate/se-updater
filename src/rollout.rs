@@ -21,6 +21,7 @@ pub struct RolloutSummary {
     pub monitor_would_native_fallback: usize,
     pub monitor_with_errors: usize,
     pub enforced_skips: usize,
+    pub selective_executions: usize,
     pub native_fallbacks: usize,
     pub dry_runs: usize,
     pub state_updates: usize,
@@ -39,6 +40,7 @@ pub fn summarize(entries: &[serde_json::Value], min_monitor_samples: usize) -> R
         monitor_would_native_fallback: 0,
         monitor_with_errors: 0,
         enforced_skips: 0,
+        selective_executions: 0,
         native_fallbacks: 0,
         dry_runs: 0,
         state_updates: 0,
@@ -78,8 +80,17 @@ pub fn summarize(entries: &[serde_json::Value], min_monitor_samples: usize) -> R
                 .or_insert(0) += 1;
         }
 
+        let selective_executed = entry
+            .get("selective_executor_result")
+            .is_some_and(|value| !value.is_null())
+            && entry
+                .get("selective_executor_error")
+                .map(|value| value.is_null())
+                .unwrap_or(true);
+
         match action {
             Some("skip") => summary.enforced_skips += 1,
+            Some("native_fallback") if selective_executed => summary.selective_executions += 1,
             Some("native_fallback") => summary.native_fallbacks += 1,
             Some("monitor_only") => {
                 summary.monitor_samples += 1;
@@ -179,5 +190,19 @@ mod tests {
         assert!(!summary.ready_for_enforce);
         assert_eq!(summary.recommendation, RolloutRecommendation::ReviewErrors);
         assert_eq!(summary.monitor_with_errors, 1);
+    }
+
+    #[test]
+    fn selective_execution_is_not_counted_as_native_fallback() {
+        let entries = vec![json!({
+            "decision": {"action": "native_fallback", "reason": "manifest_changed"},
+            "selective_executor_result": {"strategy": "metadata_only_module_enable"},
+            "selective_executor_error": null,
+        })];
+
+        let summary = summarize(&entries, 1);
+
+        assert_eq!(summary.selective_executions, 1);
+        assert_eq!(summary.native_fallbacks, 0);
     }
 }

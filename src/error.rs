@@ -52,6 +52,18 @@ pub enum Error {
     #[error("recurring executor failed with exit code {code:?}: {stderr}")]
     RecurringExecutorExit { code: Option<i32>, stderr: String },
 
+    #[error("selective executor cannot run: {0}")]
+    SelectiveExecutorUnsupported(String),
+
+    #[error("selective executor failed to start php: {0}")]
+    SelectiveExecutorStart(std::io::Error),
+
+    #[error("selective executor failed with exit code {code:?}: {stderr}")]
+    SelectiveExecutorExit { code: Option<i32>, stderr: String },
+
+    #[error("selective output template error: {0}")]
+    SelectiveOutputTemplate(String),
+
     #[error("skip cache maintenance failed to start php: {0}")]
     CacheMaintenanceStart(std::io::Error),
 

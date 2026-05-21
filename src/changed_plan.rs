@@ -59,6 +59,7 @@ pub enum ChangedModuleClassification {
     MetadataOnlyNewModule,
     ModuleRemoved,
     SetupChanged,
+    SetupVersionChanged,
     DeclarativeSchemaChanged,
     ModuleDeclarationChanged,
     RegistrationChanged,
@@ -172,7 +173,7 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
 
     let modules = modules
         .into_values()
-        .map(classify_module_change)
+        .map(|module| classify_module_change(root, module))
         .collect::<Vec<_>>();
     let recommendation = if modules.iter().all(|module| {
         module.recommendation == ChangedModuleRecommendation::CandidateMetadataOnlyFastPath
@@ -233,10 +234,10 @@ fn collect_paths(
     }
 }
 
-fn classify_module_change(group: GroupedModuleChange) -> ChangedModule {
+fn classify_module_change(root: &Path, group: GroupedModuleChange) -> ChangedModule {
     let mut blockers = Vec::new();
     let changes = group.changes;
-    let classification = classify_inputs(&changes);
+    let classification = classify_inputs(root, &group.root, &changes);
     let recommendation = match classification {
         ChangedModuleClassification::MetadataOnlyNewModule => {
             ChangedModuleRecommendation::CandidateMetadataOnlyFastPath
@@ -244,6 +245,13 @@ fn classify_module_change(group: GroupedModuleChange) -> ChangedModule {
         ChangedModuleClassification::SetupChanged => {
             blockers.push(
                 "setup PHP changed or was added; arbitrary setup code requires native or a profile"
+                    .to_string(),
+            );
+            ChangedModuleRecommendation::NativeFallback
+        }
+        ChangedModuleClassification::SetupVersionChanged => {
+            blockers.push(
+                "module declaration contains setup_version; selective executor does not write setup_module rows"
                     .to_string(),
             );
             ChangedModuleRecommendation::NativeFallback
@@ -284,7 +292,11 @@ fn classify_module_change(group: GroupedModuleChange) -> ChangedModule {
     }
 }
 
-fn classify_inputs(changes: &[ChangedInput]) -> ChangedModuleClassification {
+fn classify_inputs(
+    root: &Path,
+    module_root: &str,
+    changes: &[ChangedInput],
+) -> ChangedModuleClassification {
     if changes
         .iter()
         .any(|input| input.change == ChangedInputChange::Removed)
@@ -321,6 +333,12 @@ fn classify_inputs(changes: &[ChangedInput]) -> ChangedModuleClassification {
         )
     });
     if all_added && metadata_only && kinds.contains(&ManifestEntryKind::ModuleRegistration) {
+        if !kinds.contains(&ManifestEntryKind::ModuleDeclaration) {
+            return ChangedModuleClassification::Unknown;
+        }
+        if module_declaration_has_setup_version(root, module_root) {
+            return ChangedModuleClassification::SetupVersionChanged;
+        }
         return ChangedModuleClassification::MetadataOnlyNewModule;
     }
 
@@ -338,6 +356,12 @@ fn classify_inputs(changes: &[ChangedInput]) -> ChangedModuleClassification {
     }
 
     ChangedModuleClassification::Unknown
+}
+
+fn module_declaration_has_setup_version(root: &Path, module_root: &str) -> bool {
+    std::fs::read_to_string(root.join(module_root).join("etc/module.xml"))
+        .map(|contents| contents.contains("setup_version"))
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]
@@ -456,6 +480,45 @@ mod tests {
             ChangedModuleClassification::SetupChanged
         );
         assert!(!plan.modules[0].blockers.is_empty());
+    }
+
+    #[test]
+    fn setup_version_on_new_module_forces_native_recommendation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("app/code/Acme/Foo/etc")).expect("module dir");
+        std::fs::write(
+            root.join("app/code/Acme/Foo/etc/module.xml"),
+            r#"<config><module name=\"Acme_Foo\" setup_version=\"1.0.0\"/></config>"#,
+        )
+        .expect("module xml");
+
+        let previous = manifest("old", vec![]);
+        let current = manifest(
+            "new",
+            vec![
+                entry(
+                    "app/code/Acme/Foo/registration.php",
+                    ManifestEntryKind::ModuleRegistration,
+                ),
+                entry(
+                    "app/code/Acme/Foo/etc/module.xml",
+                    ManifestEntryKind::ModuleDeclaration,
+                ),
+            ],
+        );
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(root, &current, Some(&state));
+
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+        assert_eq!(
+            plan.modules[0].classification,
+            ChangedModuleClassification::SetupVersionChanged
+        );
     }
 
     #[test]

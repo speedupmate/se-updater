@@ -97,6 +97,21 @@ impl State {
         }
     }
 
+    pub fn new_after_selective(
+        manifest: Manifest,
+        db_state: Option<DbState>,
+        native_output: NativeOutput,
+        recurring_plan: RecurringPlan,
+        recurring_runtime_state: RecurringRuntimeState,
+        previous_state: Option<&State>,
+    ) -> Self {
+        let mut state =
+            Self::new_with_native_output(manifest, db_state, native_output, previous_state);
+        state.last_success_recurring_plan = Some(recurring_plan);
+        state.last_success_recurring_runtime_state = Some(recurring_runtime_state);
+        state
+    }
+
     pub fn native_output_for(&self, keep_generated: bool) -> Option<&NativeOutput> {
         self.last_success_native_outputs
             .iter()

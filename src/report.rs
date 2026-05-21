@@ -1,11 +1,13 @@
+use crate::changed_plan::ChangedPlan;
 use crate::decision::Decision;
 use crate::recurring::RecurringPlan;
 use crate::recurring_executor::RecurringExecutorResult;
 use crate::recurring_runtime::RecurringRuntimeState;
+use crate::selective_executor::SelectiveExecutorResult;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
 
-pub const REPORT_SCHEMA_VERSION: u32 = 3;
+pub const REPORT_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +25,9 @@ pub struct RunMetrics {
     pub decision_ms: Option<u128>,
     pub recurring_plan_ms: Option<u128>,
     pub recurring_runtime_ms: Option<u128>,
+    pub selective_plan_ms: Option<u128>,
+    pub selective_execute_ms: Option<u128>,
+    pub selective_output_ms: Option<u128>,
     pub recurring_execute_ms: Option<u128>,
     pub native_ms: Option<u128>,
     pub skip_side_effect_ms: Option<u128>,
@@ -56,6 +61,9 @@ pub struct RunReport {
     pub recurring_plan: Option<RecurringPlan>,
     pub recurring_executor_error: Option<String>,
     pub recurring_executor_result: Option<RecurringExecutorResult>,
+    pub changed_plan: Option<ChangedPlan>,
+    pub selective_executor_error: Option<String>,
+    pub selective_executor_result: Option<SelectiveExecutorResult>,
     pub skip_side_effect_strategy: Option<String>,
     pub state_updated: bool,
     pub decision: Decision,
@@ -98,6 +106,9 @@ impl RunReport {
             recurring_plan: None,
             recurring_executor_error: None,
             recurring_executor_result: None,
+            changed_plan: None,
+            selective_executor_error: None,
+            selective_executor_result: None,
             skip_side_effect_strategy: None,
             state_updated: false,
             decision,

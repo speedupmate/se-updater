@@ -13,19 +13,21 @@ mod recurring_profiles;
 mod recurring_runtime;
 mod report;
 mod rollout;
+mod selective_executor;
 mod state;
 mod util;
 
-use changed_plan::{build_changed_plan, ChangedPlan};
+use changed_plan::{build_changed_plan, ChangedPlan, ChangedPlanRecommendation};
 use clap::{Args, Parser, Subcommand};
 use cleanup::run_skip_side_effects;
 use db::DbState;
-use decision::{Decision, DecisionAction};
+use decision::{Decision, DecisionAction, DecisionReason};
 use error::{Error, Result};
 use lock::SetupLock;
 use manifest::build_manifest;
 use native::{
-    replay_native_output, replay_native_output_with_cleanup, run_native_upgrade, NativeUpgrade,
+    replay_native_output, replay_native_output_with_cleanup, run_native_upgrade, NativeOutput,
+    NativeUpgrade,
 };
 use recurring::{RecurringAction, RecurringHandler, RecurringPlan};
 use recurring_executor::{can_execute_plan, execute_recurring_handlers, has_handlers_to_execute};
@@ -37,6 +39,9 @@ use recurring_runtime::{
     profile_payload_hash, read_recurring_runtime_state, RecurringRuntimeState,
 };
 use report::{Operation, RunMetrics, RunReport};
+use selective_executor::{
+    execute_metadata_only_modules, metadata_only_module_names, synthesize_native_output,
+};
 use state::{append_history, load_state, read_history, write_last_decision, write_state, State};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -327,7 +332,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
 
     let native_upgrade = NativeUpgrade {
         keep_generated: config.keep_generated,
-        extra_args: config.native_args,
+        extra_args: config.native_args.clone(),
     };
 
     let decision_start = Instant::now();
@@ -341,6 +346,19 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
     };
     metrics.decision_ms = Some(elapsed_ms(decision_start));
+
+    let changed_plan = if !config.force_native
+        && !native_upgrade.has_extra_args()
+        && state_load_error.is_none()
+        && decision.reason == DecisionReason::ManifestChanged
+    {
+        let selective_plan_start = Instant::now();
+        let plan = build_changed_plan(&root, &manifest, state.as_ref());
+        metrics.selective_plan_ms = Some(elapsed_ms(selective_plan_start));
+        Some(plan)
+    } else {
+        None
+    };
 
     let recurring_gate = if config.force_native || native_upgrade.has_extra_args() {
         RecurringGateResult::skipped(decision)
@@ -370,6 +388,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     report.state_load_error = state_load_error;
     report.recurring_plan = recurring_gate.plan.clone();
     report.recurring_runtime_state = recurring_gate.runtime_state.clone();
+    report.changed_plan = changed_plan.clone();
     report.recurring_plan_source = recurring_gate.plan_source.clone();
     report.recurring_plan_error = recurring_gate.error.clone();
     if let Some(error) = &recurring_gate.error {
@@ -384,11 +403,34 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             config.explain,
         );
         print_changes(&decision);
+        if let Some(plan) = &report.changed_plan {
+            print_changed_plan(plan);
+        }
     }
 
     if config.dry_run {
         persist_report(&root, &mut report, total_start)?;
-        if decision.action == DecisionAction::Skip {
+        if would_attempt_selective(
+            &config,
+            &decision,
+            state.as_ref(),
+            db_state.as_ref(),
+            report.changed_plan.as_ref(),
+        ) && state
+            .as_ref()
+            .and_then(|state| state.native_output_for(config.keep_generated))
+            .is_some()
+        {
+            let modules = report
+                .changed_plan
+                .as_ref()
+                .and_then(metadata_only_module_names)
+                .unwrap_or_default();
+            println!(
+                "se-updater: dry-run would execute selective metadata-only setup path for module(s): {}",
+                modules.join(", ")
+            );
+        } else if decision.action == DecisionAction::Skip {
             if report
                 .recurring_plan
                 .as_ref()
@@ -405,6 +447,48 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             );
         }
         return Ok(());
+    }
+
+    if would_attempt_selective(
+        &config,
+        &decision,
+        state.as_ref(),
+        db_state.as_ref(),
+        report.changed_plan.as_ref(),
+    ) {
+        if let (Some(plan), Some(cached_output)) = (
+            report.changed_plan.clone(),
+            state
+                .as_ref()
+                .and_then(|state| state.native_output_for(config.keep_generated))
+                .cloned(),
+        ) {
+            let selective_execute_start = Instant::now();
+            let selective_result = run_selective_metadata_path(
+                &root,
+                &config,
+                &cached_output,
+                state.as_ref(),
+                &plan,
+                &mut report,
+                total_start,
+            );
+            if selective_result.is_ok() {
+                return Ok(());
+            }
+            report.metrics.selective_execute_ms = Some(elapsed_ms(selective_execute_start));
+            if let Err(error) = selective_result {
+                report.selective_executor_error = Some(format!(
+                    "selective metadata-only path failed; executing native setup:upgrade: {error}"
+                ));
+                report.state_capture_error = report.selective_executor_error.clone();
+            }
+        } else {
+            report.selective_executor_error = Some(
+                "selective metadata-only path requires cached native output for requested generated-file mode"
+                    .to_string(),
+            );
+        }
     }
 
     if decision.action == DecisionAction::Skip {
@@ -546,6 +630,171 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
 
     persist_report(&root, &mut report, total_start)?;
     Ok(())
+}
+
+fn would_attempt_selective(
+    config: &RunConfig,
+    decision: &Decision,
+    state: Option<&State>,
+    db_state: Option<&DbState>,
+    changed_plan: Option<&ChangedPlan>,
+) -> bool {
+    if !config.allow_selective
+        || config.monitor
+        || config.force_native
+        || !config.native_args.is_empty()
+    {
+        return false;
+    }
+    if decision.action != DecisionAction::NativeFallback
+        || decision.reason != DecisionReason::ManifestChanged
+    {
+        return false;
+    }
+    let Some(plan) = changed_plan else {
+        return false;
+    };
+    if plan.recommendation != ChangedPlanRecommendation::CandidateSelectiveFastPath
+        || metadata_only_module_names(plan).is_none()
+    {
+        return false;
+    }
+
+    db_state_matches_baseline(state, db_state)
+}
+
+fn db_state_matches_baseline(state: Option<&State>, db_state: Option<&DbState>) -> bool {
+    let Some(previous_db) = state.and_then(|state| state.last_success_db_state.as_ref()) else {
+        return false;
+    };
+    let Some(current_db) = db_state else {
+        return false;
+    };
+    previous_db.hash == current_db.hash
+}
+
+fn run_selective_metadata_path(
+    root: &Path,
+    config: &RunConfig,
+    cached_output: &NativeOutput,
+    previous_state: Option<&State>,
+    changed_plan: &ChangedPlan,
+    report: &mut RunReport,
+    total_start: Instant,
+) -> Result<()> {
+    let selective_execute_start = Instant::now();
+    let execution = execute_metadata_only_modules(root, changed_plan)?;
+    report.metrics.selective_execute_ms = Some(elapsed_ms(selective_execute_start));
+    report.selective_executor_result = Some(execution.result.clone());
+
+    let recurring_gate = build_recurring_execution_plan(root)?;
+    report.metrics.recurring_runtime_ms = recurring_gate.runtime_ms;
+    report.metrics.recurring_plan_ms = recurring_gate.plan_ms;
+    report.recurring_runtime_state = recurring_gate.runtime_state.clone();
+    report.recurring_plan = recurring_gate.plan.clone();
+    report.recurring_plan_source = recurring_gate.plan_source.clone();
+    report.recurring_plan_error = recurring_gate.error.clone();
+    if let Some(error) = recurring_gate.error {
+        return Err(Error::SelectiveExecutorUnsupported(format!(
+            "recurring plan failed after selective module enable: {error}"
+        )));
+    }
+
+    let recurring_plan = recurring_gate.plan.ok_or_else(|| {
+        Error::SelectiveExecutorUnsupported(
+            "recurring plan was unavailable after selective module enable".to_string(),
+        )
+    })?;
+    let runtime_state = recurring_gate.runtime_state.ok_or_else(|| {
+        Error::SelectiveExecutorUnsupported(
+            "recurring runtime state was unavailable after selective module enable".to_string(),
+        )
+    })?;
+    if recurring_plan.has_blockers() && !can_execute_plan(&recurring_plan) {
+        return Err(Error::SelectiveExecutorUnsupported(
+            "recurring plan has blockers after selective module enable".to_string(),
+        ));
+    }
+
+    if has_handlers_to_execute(&recurring_plan) {
+        let recurring_execute_start = Instant::now();
+        let result = execute_recurring_handlers(root, &recurring_plan)?;
+        report.metrics.recurring_execute_ms = Some(elapsed_ms(recurring_execute_start));
+        report.recurring_executor_result = Some(result);
+    }
+
+    let output_start = Instant::now();
+    let native_output =
+        synthesize_native_output(cached_output, &execution.module_order, &recurring_plan)?;
+    report.metrics.selective_output_ms = Some(elapsed_ms(output_start));
+
+    let side_effect_start = Instant::now();
+    let cleanup_output = run_skip_side_effects(root, config.keep_generated)?;
+    report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+    report.skip_side_effect_strategy = cleanup_output.cache_strategy.clone();
+
+    let post_manifest_start = Instant::now();
+    let successful_manifest = build_manifest(root)?;
+    report.metrics.post_native_manifest_ms = Some(elapsed_ms(post_manifest_start));
+
+    let post_db_start = Instant::now();
+    let successful_db_state = Some(db::read_db_state(root)?);
+    report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
+
+    let state_write_start = Instant::now();
+    write_state(
+        root,
+        &State::new_after_selective(
+            successful_manifest,
+            successful_db_state,
+            native_output.clone(),
+            recurring_plan,
+            runtime_state,
+            previous_state,
+        ),
+    )?;
+    report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
+    report.state_updated = true;
+    report.metrics.total_ms = Some(elapsed_ms(total_start));
+
+    persist_report(root, report, total_start)?;
+    if config.keep_generated {
+        replay_native_output(&native_output);
+    } else {
+        replay_native_output_with_cleanup(&native_output, &cleanup_output.messages);
+    }
+
+    Ok(())
+}
+
+fn build_recurring_execution_plan(root: &Path) -> Result<RecurringExecutionPlan> {
+    let profile_payload = recurring_profile_payload(root)?;
+    let profile_hash = profile_payload_hash(profile_payload.as_deref());
+
+    let runtime_start = Instant::now();
+    let runtime_state = read_recurring_runtime_state(root, &profile_hash)?;
+    let runtime_ms = Some(elapsed_ms(runtime_start));
+
+    let plan_start = Instant::now();
+    let plan = build_recurring_plan_with_profile_payload(root, profile_payload.as_deref())?;
+    Ok(RecurringExecutionPlan {
+        plan: Some(plan),
+        runtime_state: Some(runtime_state),
+        error: None,
+        plan_ms: Some(elapsed_ms(plan_start)),
+        runtime_ms,
+        plan_source: Some("selective_executor".to_string()),
+    })
+}
+
+#[derive(Debug)]
+struct RecurringExecutionPlan {
+    plan: Option<RecurringPlan>,
+    runtime_state: Option<RecurringRuntimeState>,
+    error: Option<String>,
+    plan_ms: Option<u128>,
+    runtime_ms: Option<u128>,
+    plan_source: Option<String>,
 }
 
 #[derive(Debug)]
@@ -724,6 +973,7 @@ fn print_rollout(root: &Path, command: RolloutCommand) -> Result<()> {
     );
     println!("monitor_with_errors: {}", summary.monitor_with_errors);
     println!("enforced_skips: {}", summary.enforced_skips);
+    println!("selective_executions: {}", summary.selective_executions);
     println!("native_fallbacks: {}", summary.native_fallbacks);
     println!("dry_runs: {}", summary.dry_runs);
     println!("state_updates: {}", summary.state_updates);

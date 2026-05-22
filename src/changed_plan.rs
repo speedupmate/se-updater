@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const CHANGED_PLAN_SCHEMA_VERSION: u32 = 1;
+pub const CHANGED_PLAN_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangedPlan {
@@ -18,6 +18,48 @@ pub struct ChangedPlan {
     pub diff: ManifestDiff,
     pub global_changes: Vec<ChangedInput>,
     pub modules: Vec<ChangedModule>,
+    pub summary: ChangedPlanSummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChangedPlanSummary {
+    pub modules: usize,
+    pub global_changes: usize,
+    pub candidate_metadata_only_modules: usize,
+    pub native_fallback_modules: usize,
+    pub classification_counts: BTreeMap<String, usize>,
+    pub recommendation_counts: BTreeMap<String, usize>,
+}
+
+impl ChangedPlanSummary {
+    fn from_changes(global_changes: &[ChangedInput], modules: &[ChangedModule]) -> Self {
+        let mut summary = Self {
+            modules: modules.len(),
+            global_changes: global_changes.len(),
+            ..Self::default()
+        };
+
+        for module in modules {
+            *summary
+                .classification_counts
+                .entry(classification_key(module.classification).to_string())
+                .or_insert(0) += 1;
+            *summary
+                .recommendation_counts
+                .entry(module_recommendation_key(module.recommendation).to_string())
+                .or_insert(0) += 1;
+            match module.recommendation {
+                ChangedModuleRecommendation::CandidateMetadataOnlyFastPath => {
+                    summary.candidate_metadata_only_modules += 1;
+                }
+                ChangedModuleRecommendation::NativeFallback => {
+                    summary.native_fallback_modules += 1;
+                }
+            }
+        }
+
+        summary
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +145,7 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
             diff: ManifestDiff::default(),
             global_changes: Vec::new(),
             modules: Vec::new(),
+            summary: ChangedPlanSummary::default(),
         };
     };
 
@@ -120,6 +163,7 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
             diff,
             global_changes: Vec::new(),
             modules: Vec::new(),
+            summary: ChangedPlanSummary::default(),
         };
     }
 
@@ -183,6 +227,7 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
     } else {
         ChangedPlanRecommendation::NativeFallback
     };
+    let summary = ChangedPlanSummary::from_changes(&global_changes, &modules);
 
     ChangedPlan {
         schema_version: CHANGED_PLAN_SCHEMA_VERSION,
@@ -194,6 +239,30 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
         diff,
         global_changes,
         modules,
+        summary,
+    }
+}
+
+fn classification_key(classification: ChangedModuleClassification) -> &'static str {
+    match classification {
+        ChangedModuleClassification::MetadataOnlyNewModule => "metadata_only_new_module",
+        ChangedModuleClassification::ModuleRemoved => "module_removed",
+        ChangedModuleClassification::SetupChanged => "setup_changed",
+        ChangedModuleClassification::SetupVersionChanged => "setup_version_changed",
+        ChangedModuleClassification::DeclarativeSchemaChanged => "declarative_schema_changed",
+        ChangedModuleClassification::ModuleDeclarationChanged => "module_declaration_changed",
+        ChangedModuleClassification::RegistrationChanged => "registration_changed",
+        ChangedModuleClassification::Mixed => "mixed",
+        ChangedModuleClassification::Unknown => "unknown",
+    }
+}
+
+fn module_recommendation_key(recommendation: ChangedModuleRecommendation) -> &'static str {
+    match recommendation {
+        ChangedModuleRecommendation::NativeFallback => "native_fallback",
+        ChangedModuleRecommendation::CandidateMetadataOnlyFastPath => {
+            "candidate_metadata_only_fast_path"
+        }
     }
 }
 

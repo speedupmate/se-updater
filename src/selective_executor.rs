@@ -270,7 +270,7 @@ mod tests {
     use super::*;
     use crate::changed_plan::{
         ChangedInput, ChangedInputChange, ChangedModule, ChangedModuleRecommendation,
-        ChangedPlanStatus,
+        ChangedPlanStatus, ChangedPlanSummary,
     };
     use crate::decision::ManifestDiff;
     use crate::manifest::ManifestEntryKind;
@@ -339,6 +339,7 @@ mod tests {
                 }],
                 blockers: Vec::new(),
             }],
+            summary: ChangedPlanSummary::default(),
         }
     }
 

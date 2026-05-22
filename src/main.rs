@@ -1204,6 +1204,24 @@ fn print_changed_plan(plan: &ChangedPlan) {
     if let Some(match_value) = plan.file_manifest_match {
         println!("file_manifest_match: {match_value}");
     }
+    println!("summary_modules: {}", plan.summary.modules);
+    println!("summary_global_changes: {}", plan.summary.global_changes);
+    println!(
+        "summary_candidate_metadata_only_modules: {}",
+        plan.summary.candidate_metadata_only_modules
+    );
+    println!(
+        "summary_native_fallback_modules: {}",
+        plan.summary.native_fallback_modules
+    );
+    print_counts(
+        "summary_classification_counts",
+        &plan.summary.classification_counts,
+    );
+    print_counts(
+        "summary_recommendation_counts",
+        &plan.summary.recommendation_counts,
+    );
 
     if plan.global_changes.is_empty() {
         println!("global_changes: none");

@@ -53,7 +53,12 @@ impl State {
         native_output: NativeOutput,
         previous_state: Option<&State>,
     ) -> Self {
+        // Cached output for the other generated-file mode is only valid for the manifest it was
+        // captured against. After a manifest change it would replay an outdated module list.
         let mut outputs = previous_state
+            .filter(|previous| {
+                previous.last_success_manifest.manifest_hash == manifest.manifest_hash
+            })
             .map(Self::native_outputs_for_carry_forward)
             .unwrap_or_default();
         outputs.retain(|output| output.keep_generated != native_output.keep_generated);
@@ -243,5 +248,141 @@ mod tests {
 
         let entries = read_history(root, 2).expect("history read");
         assert_eq!(entries, vec![json!({ "run": 2 }), json!({ "run": 3 })]);
+    }
+
+    #[test]
+    fn native_output_for_other_mode_is_kept_when_manifest_is_unchanged() {
+        let previous = state_with_outputs("same", &[true, false]);
+
+        let next = State::new_with_native_output(
+            manifest("same"),
+            None,
+            output(true, "fresh keep"),
+            Some(&previous),
+        );
+
+        assert_eq!(
+            next.native_output_for(true).map(|o| o.stdout.as_str()),
+            Some("fresh keep")
+        );
+        assert_eq!(
+            next.native_output_for(false).map(|o| o.stdout.as_str()),
+            Some("old false")
+        );
+    }
+
+    #[test]
+    fn native_output_for_other_mode_is_dropped_when_manifest_changes() {
+        let previous = state_with_outputs("old", &[true, false]);
+
+        let next = State::new_with_native_output(
+            manifest("new"),
+            None,
+            output(true, "fresh keep"),
+            Some(&previous),
+        );
+
+        assert!(next.native_output_for(true).is_some());
+        assert!(
+            next.native_output_for(false).is_none(),
+            "stale output for the other mode must not survive a manifest change"
+        );
+    }
+
+    #[test]
+    fn selective_state_drops_other_mode_output_after_manifest_change() {
+        let previous = state_with_outputs("old", &[true, false]);
+
+        let next = State::new_after_selective(
+            manifest("new"),
+            None,
+            output(false, "synthesized"),
+            recurring_plan(),
+            runtime_state(),
+            Some(&previous),
+        );
+
+        assert!(next.native_output_for(true).is_none());
+        assert_eq!(
+            next.native_output_for(false).map(|o| o.stdout.as_str()),
+            Some("synthesized")
+        );
+        assert!(next.last_success_recurring_plan.is_some());
+    }
+
+    #[test]
+    fn skip_state_carries_all_outputs_forward() {
+        let previous = state_with_outputs("same", &[true, false]);
+
+        let next = State::new_after_skip(
+            manifest("same"),
+            None,
+            recurring_plan(),
+            runtime_state(),
+            Some(&previous),
+        );
+
+        assert!(next.native_output_for(true).is_some());
+        assert!(next.native_output_for(false).is_some());
+    }
+
+    fn state_with_outputs(manifest_hash: &str, modes: &[bool]) -> State {
+        let mut state = State::new(manifest(manifest_hash), None);
+        state.last_success_native_outputs = modes
+            .iter()
+            .map(|mode| output(*mode, &format!("old {mode}")))
+            .collect();
+        state
+    }
+
+    fn manifest(hash: &str) -> Manifest {
+        Manifest {
+            schema_version: crate::manifest::MANIFEST_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            generated_at_unix: 0,
+            root: "/tmp/magento".to_string(),
+            manifest_hash: hash.to_string(),
+            entries: Vec::new(),
+            missing_required: Vec::new(),
+            stats: crate::manifest::ManifestStats {
+                entries: 0,
+                missing_required: 0,
+                bytes_hashed: 0,
+            },
+        }
+    }
+
+    fn output(keep_generated: bool, stdout: &str) -> NativeOutput {
+        NativeOutput {
+            keep_generated,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    fn recurring_plan() -> RecurringPlan {
+        RecurringPlan {
+            schema_version: 1,
+            captured_at_unix: 0,
+            enabled_modules: 0,
+            handlers: Vec::new(),
+            summary: Default::default(),
+        }
+    }
+
+    fn runtime_state() -> RecurringRuntimeState {
+        RecurringRuntimeState {
+            schema_version: 1,
+            predicate_contract_version: 1,
+            captured_at_unix: 0,
+            hash: "runtime".to_string(),
+            profile_payload_hash: "profiles".to_string(),
+            connection: crate::db::DbConnectionFingerprint {
+                resource: "default".to_string(),
+                database: "magento".to_string(),
+                table_prefix: String::new(),
+            },
+            sections: Vec::new(),
+        }
     }
 }

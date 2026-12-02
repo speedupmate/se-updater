@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\DataExporter\\Setup\\Recurring",
       "mode": "data_exporter_feed_indexers_scheduled",
+      "source_sha256": [
+        "cace4f9a07d4a36118c868bf07d6bf5e7566e7f89fa76bfacb93d37b4bcadea3"
+      ],
       "reason": "data exporter feed indexers are already scheduled"
     }
   ]

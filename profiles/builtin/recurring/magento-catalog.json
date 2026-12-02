@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\Catalog\\Setup\\Recurring",
       "mode": "external_fk_constraints_exist",
+      "source_sha256": [
+        "058b9ae44dc3395cd7dfd011c87bd74c6ca95d19f898c26fd3a5b0332c7532ed"
+      ],
       "reason": "catalog category/product external FK constraints already exist",
       "external_fk_constraints_exist": [
         {

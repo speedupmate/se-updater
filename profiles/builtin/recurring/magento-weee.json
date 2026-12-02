@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\Weee\\Setup\\Recurring",
       "mode": "external_fk_constraints_exist",
+      "source_sha256": [
+        "7050ac5069c20b9c23dbb75101f2d43174592bb9da3526eda52930ae26c6e5c7"
+      ],
       "reason": "WEEE external FK constraints already exist",
       "external_fk_constraints_exist": [
         {

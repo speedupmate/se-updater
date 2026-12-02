@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\CatalogUrlRewrite\\Setup\\Recurring",
       "mode": "external_fk_constraints_exist",
+      "source_sha256": [
+        "64386adbc557681009e368f37b0e26d78fa1cf8ae8c8ef66beccb892a3e4b8e1"
+      ],
       "reason": "catalog URL rewrite external FK constraints already exist",
       "external_fk_constraints_exist": [
         {

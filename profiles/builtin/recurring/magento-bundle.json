@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\Bundle\\Setup\\Recurring",
       "mode": "external_fk_constraints_exist",
+      "source_sha256": [
+        "8f71f331f2447841314a0bb236978da735e4abc867349c4f3dff666009b245cc"
+      ],
       "reason": "bundle external FK constraints already exist",
       "external_fk_constraints_exist": [
         {

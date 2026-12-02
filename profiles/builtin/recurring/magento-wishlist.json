@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\Wishlist\\Setup\\Recurring",
       "mode": "external_fk_constraints_exist",
+      "source_sha256": [
+        "d6bf70dc31e6bbf0b3b6dc9b23475d47ee8033162af2496edc8516960ef886f0"
+      ],
       "reason": "wishlist external FK constraints already exist",
       "external_fk_constraints_exist": [
         {

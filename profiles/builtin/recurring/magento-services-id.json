@@ -7,6 +7,9 @@
       "kind": "data",
       "class_name": "Magento\\ServicesId\\Setup\\RecurringData",
       "mode": "services_id_cloud_config_empty",
+      "source_sha256": [
+        "93f10a0b76123cebc52f7ab033d09220e9513db86130d2b263196987f08d0a03"
+      ],
       "reason": "environment id or cloud id is empty, so native handler would not call registry"
     }
   ]

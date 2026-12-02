@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\Integration\\Setup\\Recurring",
       "mode": "no_config_based_integrations",
+      "source_sha256": [
+        "fa5e9e5eee9e277b93ab7d2f1a687b45e7f036f496161dcb8587df6d2763c983"
+      ],
       "reason": "no config-based integrations are declared"
     }
   ]

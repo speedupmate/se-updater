@@ -7,6 +7,9 @@
       "kind": "data",
       "class_name": "Magento\\Customer\\Setup\\RecurringData",
       "mode": "customer_grid_flat_current",
+      "source_sha256": [
+        "105d2f65c7569c25f98bf6c5bcd4835ddc1bfeefaa15a082a0a61e5c6638067b"
+      ],
       "reason": "customer_grid_flat exists and customer_grid indexer is not invalid"
     }
   ]

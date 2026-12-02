@@ -377,6 +377,8 @@ mod tests {
             captured_at_unix: 0,
             hash: "runtime".to_string(),
             profile_payload_hash: "profiles".to_string(),
+            config_inputs_hash: "config".to_string(),
+            planner_contract_hash: "planner".to_string(),
             connection: crate::db::DbConnectionFingerprint {
                 resource: "default".to_string(),
                 database: "magento".to_string(),

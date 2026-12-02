@@ -6,7 +6,7 @@ use std::process::Command;
 
 pub const RECURRING_PLAN_SCHEMA_VERSION: u32 = 1;
 
-const RECURRING_PLAN_PHP: &str = r#"
+pub(crate) const RECURRING_PLAN_PHP: &str = r#"
 function se_updater_fail(string $message, int $code): void {
     fwrite(STDERR, $message . PHP_EOL);
     exit($code);

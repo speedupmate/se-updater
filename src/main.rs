@@ -24,7 +24,7 @@ use db::DbState;
 use decision::{Decision, DecisionAction, DecisionReason};
 use error::{Error, Result};
 use lock::SetupLock;
-use manifest::build_manifest;
+use manifest::{build_manifest, Manifest};
 use native::{
     replay_native_output, replay_native_output_with_cleanup, run_native_upgrade, NativeOutput,
     NativeUpgrade,
@@ -36,7 +36,7 @@ use recurring_profiles::{
     recurring_profile_payload,
 };
 use recurring_runtime::{
-    profile_payload_hash, read_recurring_runtime_state, RecurringRuntimeState,
+    profile_payload_hash, read_recurring_runtime_state, RecurringRuntimeState, RuntimeKeyInputs,
 };
 use report::{Operation, RunMetrics, RunReport};
 use selective_executor::{
@@ -70,13 +70,22 @@ enum Commands {
     History(HistoryCommand),
     Doctor(DoctorCommand),
     Rollout(RolloutCommand),
-    RecurringPlan(StatusCommand),
+    RecurringPlan(RecurringPlanCommand),
 }
 
 #[derive(Debug, Args)]
 struct OutputCommand {
     #[arg(long)]
     compact: bool,
+}
+
+#[derive(Debug, Args)]
+struct RecurringPlanCommand {
+    #[arg(long)]
+    json: bool,
+    /// Print the recurring runtime state (cache key) instead of the plan. Read-only.
+    #[arg(long)]
+    runtime: bool,
 }
 
 #[derive(Debug, Args)]
@@ -211,7 +220,7 @@ fn run() -> Result<()> {
             } else {
                 decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
             };
-            let recurring_gate = apply_recurring_gate(&root, decision, state.as_ref());
+            let recurring_gate = apply_recurring_gate(&root, &manifest, decision, state.as_ref());
             let decision = recurring_gate.decision;
             if command.json {
                 print_json(&decision, false)?;
@@ -234,7 +243,7 @@ fn run() -> Result<()> {
             } else {
                 decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
             };
-            let recurring_gate = apply_recurring_gate(&root, decision, state.as_ref());
+            let recurring_gate = apply_recurring_gate(&root, &manifest, decision, state.as_ref());
             let decision = recurring_gate.decision;
             if command.json {
                 print_json(&decision, false)?;
@@ -285,6 +294,38 @@ fn run() -> Result<()> {
             }
         }
         Commands::Rollout(command) => print_rollout(&root, command)?,
+        Commands::RecurringPlan(command) if command.runtime => {
+            let manifest = build_manifest(&root)?;
+            let profile_payload = recurring_profile_payload(&root)?;
+            let key_inputs = RuntimeKeyInputs::collect(
+                &root,
+                &manifest,
+                profile_payload_hash(profile_payload.as_deref()),
+            )?;
+            let runtime_state = read_recurring_runtime_state(&root, &key_inputs)?;
+            if command.json {
+                print_json(&runtime_state, false)?;
+            } else {
+                println!("schema_version: {}", runtime_state.schema_version);
+                println!("hash: {}", runtime_state.hash);
+                println!(
+                    "profile_payload_hash: {}",
+                    runtime_state.profile_payload_hash
+                );
+                println!("config_inputs_hash: {}", runtime_state.config_inputs_hash);
+                println!(
+                    "planner_contract_hash: {}",
+                    runtime_state.planner_contract_hash
+                );
+                println!("sections:");
+                for section in &runtime_state.sections {
+                    println!(
+                        "  - {}: rows={} missing={}",
+                        section.name, section.rows, section.missing
+                    );
+                }
+            }
+        }
         Commands::RecurringPlan(command) => {
             let plan = build_recurring_plan_with_profiles(&root)?;
             if command.json {
@@ -363,7 +404,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     let recurring_gate = if config.force_native || native_upgrade.has_extra_args() {
         RecurringGateResult::skipped(decision)
     } else {
-        apply_recurring_gate(&root, decision, state.as_ref())
+        apply_recurring_gate(&root, &manifest, decision, state.as_ref())
     };
     decision = if config.monitor {
         decision::monitor_decision(recurring_gate.decision)
@@ -466,6 +507,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             let selective_execute_start = Instant::now();
             let selective_result = run_selective_metadata_path(
                 &root,
+                &manifest,
                 &config,
                 &cached_output,
                 state.as_ref(),
@@ -672,8 +714,10 @@ fn db_state_matches_baseline(state: Option<&State>, db_state: Option<&DbState>) 
     previous_db.hash == current_db.hash
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_selective_metadata_path(
     root: &Path,
+    manifest: &Manifest,
     config: &RunConfig,
     cached_output: &NativeOutput,
     previous_state: Option<&State>,
@@ -686,7 +730,7 @@ fn run_selective_metadata_path(
     report.metrics.selective_execute_ms = Some(elapsed_ms(selective_execute_start));
     report.selective_executor_result = Some(execution.result.clone());
 
-    let recurring_gate = build_recurring_execution_plan(root)?;
+    let recurring_gate = build_recurring_execution_plan(root, manifest)?;
     report.metrics.recurring_runtime_ms = recurring_gate.runtime_ms;
     report.metrics.recurring_plan_ms = recurring_gate.plan_ms;
     report.recurring_runtime_state = recurring_gate.runtime_state.clone();
@@ -766,12 +810,16 @@ fn run_selective_metadata_path(
     Ok(())
 }
 
-fn build_recurring_execution_plan(root: &Path) -> Result<RecurringExecutionPlan> {
+fn build_recurring_execution_plan(
+    root: &Path,
+    manifest: &Manifest,
+) -> Result<RecurringExecutionPlan> {
     let profile_payload = recurring_profile_payload(root)?;
     let profile_hash = profile_payload_hash(profile_payload.as_deref());
 
     let runtime_start = Instant::now();
-    let runtime_state = read_recurring_runtime_state(root, &profile_hash)?;
+    let key_inputs = RuntimeKeyInputs::collect(root, manifest, profile_hash)?;
+    let runtime_state = read_recurring_runtime_state(root, &key_inputs)?;
     let runtime_ms = Some(elapsed_ms(runtime_start));
 
     let plan_start = Instant::now();
@@ -823,6 +871,7 @@ impl RecurringGateResult {
 
 fn apply_recurring_gate(
     root: &Path,
+    manifest: &Manifest,
     decision: Decision,
     state: Option<&State>,
 ) -> RecurringGateResult {
@@ -847,7 +896,21 @@ fn apply_recurring_gate(
     let profile_hash = profile_payload_hash(profile_payload.as_deref());
 
     let runtime_start = Instant::now();
-    let runtime_state = match read_recurring_runtime_state(root, &profile_hash) {
+    let key_inputs = match RuntimeKeyInputs::collect(root, manifest, profile_hash) {
+        Ok(key_inputs) => key_inputs,
+        Err(error) => {
+            return RecurringGateResult {
+                decision: decision::recurring_setup_required(decision),
+                plan: None,
+                runtime_state: None,
+                error: Some(error.to_string()),
+                plan_ms: None,
+                runtime_ms: Some(elapsed_ms(runtime_start)),
+                plan_source: None,
+            };
+        }
+    };
+    let runtime_state = match read_recurring_runtime_state(root, &key_inputs) {
         Ok(runtime_state) => runtime_state,
         Err(error) => {
             return RecurringGateResult {
@@ -911,11 +974,7 @@ fn cached_recurring_plan(
         return None;
     }
     let cached_runtime = state.last_success_recurring_runtime_state.as_ref()?;
-    if cached_runtime.schema_version != runtime_state.schema_version
-        || cached_runtime.predicate_contract_version != runtime_state.predicate_contract_version
-        || cached_runtime.profile_payload_hash != runtime_state.profile_payload_hash
-        || cached_runtime.hash != runtime_state.hash
-    {
+    if !cached_runtime.cache_key_matches(runtime_state) {
         return None;
     }
     state.last_success_recurring_plan.clone()
@@ -1442,6 +1501,8 @@ mod tests {
             captured_at_unix: 1,
             hash: hash.to_string(),
             profile_payload_hash: profile_hash.to_string(),
+            config_inputs_hash: "config".to_string(),
+            planner_contract_hash: "planner".to_string(),
             connection: db::DbConnectionFingerprint {
                 resource: "default".to_string(),
                 database: "magento".to_string(),

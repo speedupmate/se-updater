@@ -393,6 +393,7 @@ pub(crate) fn mode_binding(
         M::NoConfigBasedIntegrations => &[("Magento_Integration", Schema)],
         M::ConfigurableSampleDataIndexersCurrent => &[("Magento_ConfigurableSampleData", Data)],
         M::MessageQueuePoisonPillSql => &[("Magento_MessageQueue", Schema)],
+        M::HyvaDefaultThemeParentNull => &[("Hyva_Theme", Data)],
     };
     Some(binding)
 }
@@ -468,6 +469,7 @@ impl RecurringProfileHandler {
             RecurringProfileMode::ServicesIdCloudConfigEmpty => {}
             RecurringProfileMode::ThemeRegisteredAndDesignGridCurrent => {}
             RecurringProfileMode::MessageQueuePoisonPillSql => {}
+            RecurringProfileMode::HyvaDefaultThemeParentNull => {}
             RecurringProfileMode::ConfigFanoutEquals => {
                 let Some(predicate) = &self.config_fanout_equals else {
                     return Err(Error::RecurringProfileInvalid {
@@ -908,6 +910,7 @@ mod tests {
             RecurringProfileMode::NoConfigBasedIntegrations,
             RecurringProfileMode::ConfigurableSampleDataIndexersCurrent,
             RecurringProfileMode::MessageQueuePoisonPillSql,
+            RecurringProfileMode::HyvaDefaultThemeParentNull,
         ];
         for mode in modes {
             let binding = mode_binding(mode).expect("module-specific");

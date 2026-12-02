@@ -894,6 +894,9 @@ function se_updater_profile_config_fanout_classification(?object $objectManager,
             $methods[] = $code;
         }
         sort($methods);
+        if (empty($methods)) {
+            return se_updater_profile_dirty_classification($profileHandler, $predicateName, 'no payment methods matched ' . $methodPrefix . '; cannot prove the handler is a no-op');
+        }
 
         $missing = [];
         $different = [];
@@ -1080,10 +1083,36 @@ function se_updater_services_id_cloud_config_predicate(?object $objectManager): 
     }
 }
 
+/**
+ * The direct SQL poison-pill write mirrors Magento's own PoisonPill resource model. It is only
+ * equivalent when that implementation is the active preference and nothing intercepts put().
+ */
+function se_updater_poison_pill_guard(?object $objectManager): ?string {
+    if ($objectManager === null) {
+        return 'Magento object manager unavailable for poison pill preference lookup';
+    }
+    try {
+        $expected = 'Magento\\MessageQueue\\Model\\ResourceModel\\PoisonPill';
+        $config = $objectManager->get(\Magento\Framework\ObjectManager\ConfigInterface::class);
+        $preference = ltrim((string)$config->getPreference(\Magento\Framework\MessageQueue\PoisonPill\PoisonPillPutInterface::class), '\\');
+        if ($preference !== $expected) {
+            return 'PoisonPillPutInterface preference is ' . $preference . ', expected ' . $expected;
+        }
+        $pluginList = $objectManager->get(\Magento\Framework\Interception\PluginListInterface::class);
+        if ($pluginList->getNext($expected, 'put') !== null) {
+            return 'plugins intercept ' . $expected . '::put';
+        }
+        return null;
+    } catch (Throwable $e) {
+        return 'poison pill preference check failed: ' . $e->getMessage();
+    }
+}
+
 function se_updater_apply_profile_classification(
     string $module,
     string $kind,
     string $className,
+    string $handlerPath,
     array $classification,
     PDO $pdo,
     string $prefix,
@@ -1102,6 +1131,21 @@ function se_updater_apply_profile_classification(
 
     $profileHandler = $profileHandlers[$key];
     $mode = (string)($profileHandler['mode'] ?? '');
+    $certifiedDigests = $profileHandler['source_sha256'] ?? [];
+    if (!is_array($certifiedDigests)) {
+        $certifiedDigests = [];
+    }
+    if (!empty($certifiedDigests)) {
+        $currentDigest = is_file($handlerPath) ? hash_file('sha256', $handlerPath) : false;
+        if ($currentDigest === false || !in_array($currentDigest, $certifiedDigests, true)) {
+            return [
+                'action' => 'unknown',
+                'predicate' => null,
+                'reason' => 'handler source not certified by profile (sha256 ' . ($currentDigest === false ? 'unreadable' : $currentDigest) . ')',
+                'profile' => se_updater_profile_metadata($profileHandler, $mode),
+            ];
+        }
+    }
     if ($mode === 'bridge_execute') {
         return se_updater_profile_bridge_classification($profileHandler);
     }
@@ -1178,6 +1222,15 @@ function se_updater_apply_profile_classification(
         return $classification;
     }
     if ($mode === 'message_queue_poison_pill_sql') {
+        $guard = se_updater_poison_pill_guard($objectManager);
+        if ($guard !== null) {
+            return [
+                'action' => 'unknown',
+                'predicate' => 'message_queue_poison_pill_written_each_run',
+                'reason' => $guard,
+                'profile' => se_updater_profile_metadata($profileHandler, $mode),
+            ];
+        }
         return [
             'action' => 'requires_native',
             'predicate' => 'message_queue_poison_pill_written_each_run',
@@ -1194,127 +1247,13 @@ function se_updater_apply_profile_classification(
     ];
 }
 
-function se_updater_classify(string $module, string $kind, PDO $pdo, string $prefix, ?object $objectManager, string $root): array {
-    $externalFkModules = [
-        'Magento_Catalog' => true,
-        'Magento_CatalogInventory' => true,
-        'Magento_Bundle' => true,
-        'Magento_CatalogUrlRewrite' => true,
-        'Magento_ConfigurableProduct' => true,
-        'Magento_Weee' => true,
-        'Magento_Reports' => true,
-        'Magento_ProductAlert' => true,
-        'Magento_Wishlist' => true,
-    ];
-
-    if ($kind === 'schema' && isset($externalFkModules[$module])) {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => $module . ' schema recurring requires a built-in external FK profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_Amqp' && $kind === 'schema') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_Amqp schema recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_Theme' && $kind === 'data') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_Theme data recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_Indexer' && $kind === 'schema') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_Indexer schema recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_Integration' && $kind === 'schema') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_Integration schema recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_SalesSequence' && ($kind === 'schema' || $kind === 'data')) {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_SalesSequence recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_DataExporter' && $kind === 'schema') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_DataExporter schema recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_MessageQueue' && $kind === 'schema') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_MessageQueue schema recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_ConfigurableSampleData' && $kind === 'data') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_ConfigurableSampleData data recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_Customer' && $kind === 'data') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_Customer data recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_Cron' && $kind === 'schema') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_Cron schema recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_MysqlMq' && $kind === 'schema') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_MysqlMq schema recurring requires a built-in profile contract',
-        ];
-    }
-
-    if ($module === 'Magento_ServicesId' && $kind === 'data') {
-        return [
-            'action' => 'unknown',
-            'predicate' => null,
-            'reason' => 'Magento_ServicesId data recurring requires a built-in profile contract',
-        ];
-    }
-
+function se_updater_classify(string $module, string $kind): array {
+    // Every certified handler is classified through a profile. Anything without one is unknown
+    // and forces native setup:upgrade.
     return [
         'action' => 'unknown',
         'predicate' => null,
-        'reason' => 'no certified recurring predicate for ' . $module . ' ' . $kind,
+        'reason' => 'no certified recurring profile for ' . $module . ' ' . $kind,
     ];
 }
 
@@ -1410,11 +1349,12 @@ foreach ($enabledModules as $module) {
     if (is_file($schemaPath)) {
         $className = $baseClass . '\\Recurring';
         $classificationStart = microtime(true);
-        $classification = se_updater_classify($module, 'schema', $pdo, $prefix, $objectManager, $root);
+        $classification = se_updater_classify($module, 'schema');
         $classification = se_updater_apply_profile_classification(
             $module,
             'schema',
             $className,
+            $schemaPath,
             $classification,
             $pdo,
             $prefix,
@@ -1436,11 +1376,12 @@ foreach ($enabledModules as $module) {
     if (is_file($dataPath)) {
         $className = $baseClass . '\\RecurringData';
         $classificationStart = microtime(true);
-        $classification = se_updater_classify($module, 'data', $pdo, $prefix, $objectManager, $root);
+        $classification = se_updater_classify($module, 'data');
         $classification = se_updater_apply_profile_classification(
             $module,
             'data',
             $className,
+            $dataPath,
             $classification,
             $pdo,
             $prefix,

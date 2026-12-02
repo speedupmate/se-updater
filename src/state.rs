@@ -357,6 +357,7 @@ mod tests {
             keep_generated,
             stdout: stdout.to_string(),
             stderr: String::new(),
+            ..Default::default()
         }
     }
 

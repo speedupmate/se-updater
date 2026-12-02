@@ -18,7 +18,7 @@ mod state;
 mod util;
 
 use changed_plan::{build_changed_plan, ChangedPlan, ChangedPlanRecommendation};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use cleanup::run_skip_side_effects;
 use db::DbState;
 use decision::{Decision, DecisionAction, DecisionReason};
@@ -53,6 +53,11 @@ use util::normalize_path;
 struct Cli {
     #[arg(long, default_value = ".")]
     root: PathBuf,
+
+    /// Colour Magento output like a terminal run of bin/magento. `auto` colours when stdout is a
+    /// terminal and NO_COLOR is unset; wrappers that pipe our output pass always/never.
+    #[arg(long, value_enum, default_value_t = ColorMode::Auto, global = true)]
+    color: ColorMode,
 
     #[command(subcommand)]
     command: Commands,
@@ -171,8 +176,30 @@ struct RolloutCommand {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ColorMode {
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorMode {
+    fn resolve(self) -> bool {
+        match self {
+            ColorMode::Always => true,
+            ColorMode::Never => false,
+            ColorMode::Auto => {
+                use std::io::IsTerminal;
+                std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+                    && std::io::stdout().is_terminal()
+            }
+        }
+    }
+}
+
 struct RunConfig {
     operation: Operation,
+    color: bool,
     keep_generated: bool,
     monitor: bool,
     force_native: bool,
@@ -184,9 +211,10 @@ struct RunConfig {
 
 /// Prime always runs native Magento and never takes the selective path, so the state it
 /// records is a trusted native baseline.
-fn prime_run_config(command: PrimeCommand) -> RunConfig {
+fn prime_run_config(command: PrimeCommand, color: bool) -> RunConfig {
     RunConfig {
         operation: Operation::Prime,
+        color,
         keep_generated: command.keep_generated,
         monitor: false,
         force_native: true,
@@ -207,6 +235,7 @@ fn main() {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let root = cli.root.canonicalize().unwrap_or(cli.root);
+    let color = cli.color.resolve();
 
     match cli.command {
         Commands::Manifest(command) => {
@@ -279,6 +308,7 @@ fn run() -> Result<()> {
             root,
             RunConfig {
                 operation: Operation::Upgrade,
+                color,
                 keep_generated: command.keep_generated,
                 monitor: command.monitor,
                 force_native: command.force_native,
@@ -288,7 +318,7 @@ fn run() -> Result<()> {
                 native_args: command.native_args,
             },
         )?,
-        Commands::Prime(command) => run_upgrade(root, prime_run_config(command))?,
+        Commands::Prime(command) => run_upgrade(root, prime_run_config(command, color))?,
         Commands::History(command) => print_history(&root, command)?,
         Commands::Doctor(command) => {
             let report = doctor::run_doctor(&root, command.require_state);
@@ -401,6 +431,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
 
     let native_upgrade = NativeUpgrade {
         keep_generated: config.keep_generated,
+        color: config.color,
         extra_args: config.native_args.clone(),
     };
 
@@ -623,11 +654,12 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                         }
                         persist_report(&root, &mut report, total_start)?;
                         if config.keep_generated {
-                            replay_native_output(cached_output);
+                            replay_native_output(cached_output, config.color);
                         } else {
                             replay_native_output_with_cleanup(
                                 cached_output,
                                 &cleanup_output.messages,
+                                config.color,
                             );
                         }
                         return Ok(());
@@ -830,9 +862,9 @@ fn run_selective_metadata_path(
 
     persist_report(root, report, total_start)?;
     if config.keep_generated {
-        replay_native_output(&native_output);
+        replay_native_output(&native_output, config.color);
     } else {
-        replay_native_output_with_cleanup(&native_output, &cleanup_output.messages);
+        replay_native_output_with_cleanup(&native_output, &cleanup_output.messages, config.color);
     }
 
     Ok(())
@@ -1494,12 +1526,15 @@ mod tests {
 
     #[test]
     fn prime_config_forces_native_and_disables_selective() {
-        let config = prime_run_config(PrimeCommand {
-            keep_generated: true,
-            explain: false,
-            dry_run: false,
-            native_args: Vec::new(),
-        });
+        let config = prime_run_config(
+            PrimeCommand {
+                keep_generated: true,
+                explain: false,
+                dry_run: false,
+                native_args: Vec::new(),
+            },
+            false,
+        );
 
         assert_eq!(config.operation, Operation::Prime);
         assert!(config.force_native);
@@ -1615,6 +1650,7 @@ mod tests {
             keep_generated: true,
             stdout: "cached".to_string(),
             stderr: String::new(),
+            ..Default::default()
         }];
         state::write_state(&root, &previous).expect("seed state");
         let before = std::fs::read(state::state_path(&root)).expect("state before");
@@ -1623,6 +1659,7 @@ mod tests {
             root.clone(),
             RunConfig {
                 operation: Operation::Upgrade,
+                color: false,
                 keep_generated: true,
                 monitor: false,
                 force_native: false,
@@ -1700,6 +1737,7 @@ mod tests {
         fn config(&self) -> RunConfig {
             RunConfig {
                 operation: Operation::Upgrade,
+                color: false,
                 keep_generated: true,
                 monitor: false,
                 force_native: false,

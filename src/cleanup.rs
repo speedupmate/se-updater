@@ -155,8 +155,13 @@ fn redis_cache_maintenance_eligibility(
         Err(message) => return RedisCacheMaintenanceEligibility::Unsupported(message),
     };
 
+    // Without an explicit page_cache frontend Magento falls back to its file page cache in
+    // var/page_cache, which the Redis fast path does not clean.
     let Some(page_frontend) = frontends.get("page_cache") else {
-        return RedisCacheMaintenanceEligibility::Eligible;
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "page_cache frontend is not configured; Magento would use the file page cache"
+                .to_string(),
+        );
     };
     if !is_redis_frontend(page_frontend) {
         return RedisCacheMaintenanceEligibility::Unsupported(
@@ -622,6 +627,15 @@ mod tests {
         }));
 
         assert_unsupported_contains(&inspection, "unsupported cache frontends: custom");
+    }
+
+    #[test]
+    fn redis_cache_eligibility_rejects_missing_page_cache() {
+        let inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_")
+        }));
+
+        assert_unsupported_contains(&inspection, "page_cache frontend is not configured");
     }
 
     #[test]

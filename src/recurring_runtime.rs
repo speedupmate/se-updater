@@ -25,8 +25,12 @@ pub const RECURRING_CONFIG_INPUT_FILES: &[&str] = &[
     "etc/integration/api.xml",
     "etc/integration/config.xml",
     "etc/di.xml",
+    // Observers and frontend DI feed hyva_config_generate_before (Hyvä modules config check).
+    "etc/events.xml",
+    "etc/frontend/events.xml",
+    "etc/frontend/di.xml",
 ];
-const GLOBAL_CONFIG_INPUT_FILES: &[&str] = &["app/etc/di.xml"];
+const GLOBAL_CONFIG_INPUT_FILES: &[&str] = &["app/etc/di.xml", "app/etc/hyva-themes.json"];
 
 const RECURRING_RUNTIME_PHP: &str = r#"
 function se_updater_fail(string $message, int $code): void {
@@ -580,12 +584,15 @@ mod tests {
             let changed = recurring_config_inputs_hash(root, &manifest).expect("changed");
             assert_ne!(added, changed, "changing {relative} should change the hash");
         }
-        let before_global = recurring_config_inputs_hash(root, &manifest).expect("before");
-        write(root, "app/etc/di.xml", "<config/>\n");
-        assert_ne!(
-            before_global,
-            recurring_config_inputs_hash(root, &manifest).expect("global")
-        );
+        for global in GLOBAL_CONFIG_INPUT_FILES {
+            let before_global = recurring_config_inputs_hash(root, &manifest).expect("before");
+            write(root, global, "{}\n");
+            assert_ne!(
+                before_global,
+                recurring_config_inputs_hash(root, &manifest).expect("global"),
+                "adding {global} should change the hash"
+            );
+        }
 
         let before_unlisted = recurring_config_inputs_hash(root, &manifest).expect("before");
         write(
@@ -593,7 +600,11 @@ mod tests {
             "app/code/Acme/Foo/etc/adminhtml/system.xml",
             "<config/>\n",
         );
-        write(root, "app/code/Acme/Foo/etc/frontend/di.xml", "<config/>\n");
+        write(
+            root,
+            "app/code/Acme/Foo/etc/adminhtml/di.xml",
+            "<config/>\n",
+        );
         write(
             root,
             "app/code/Acme/Unregistered/etc/mview.xml",

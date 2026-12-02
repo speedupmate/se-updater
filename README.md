@@ -12,8 +12,8 @@ Measured on this application:
 native setup:upgrade (default): about 50-56s real
 no-op decision path (manifest + DB probe): about 0.12s real
 metadata-only new module, selective path: 2.43s real (native: about 50s)
-recurring handlers (live, 2026-12-02): 21 predicate skips + 1 direct SQL certified;
-  Adyen_Payment and 2 new Hyva_Theme handlers uncertified -> native fallback
+recurring handlers (live, 2026-12-02): 25 certified = 24 predicate skips + 1 direct SQL
+  (includes Adyen_Payment 11.1.0 and Hyva_Theme 1.5.2 schema/data)
 ```
 
 Selective and skip runs replay native-compatible output. Synthesis is checked byte-for-byte against a recorded native `setup:upgrade` output in the test suite.
@@ -79,7 +79,8 @@ Recurring plan cache inputs (not setup inputs; a change triggers a replan, not n
 etc/indexer.xml, etc/mview.xml
 etc/queue.xml, etc/queue_topology.xml, etc/queue_consumer.xml, etc/queue_publisher.xml, etc/communication.xml
 etc/integration.xml, etc/integration/api.xml, etc/integration/config.xml
-etc/di.xml, plus app/etc/di.xml
+etc/di.xml, etc/events.xml, etc/frontend/events.xml, etc/frontend/di.xml
+plus app/etc/di.xml and app/etc/hyva-themes.json
 ```
 
 DB setup-state tracking reads:
@@ -323,7 +324,7 @@ cargo clippy --all-targets: no warnings
 cargo fmt -- --check: passed
 synthesized selective output: byte-identical to recorded native setup:upgrade output (unit test)
 native failure: state.json unchanged (unit test with a failing bin/magento)
-profiles (live app, 2026-12-02): 22 certified; Adyen pinned to 10.10.1 while 11.1.0 is installed (uncertified, native)
+profiles (live app, 2026-12-02): 25 handlers certified, exit 0
 ```
 
 Change-detection matrix covers:

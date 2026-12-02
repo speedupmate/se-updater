@@ -205,4 +205,68 @@ mod tests {
         assert_eq!(summary.selective_executions, 1);
         assert_eq!(summary.native_fallbacks, 0);
     }
+
+    #[test]
+    fn failed_selective_attempt_counts_as_native_fallback() {
+        let entries = vec![json!({
+            "decision": {"action": "native_fallback", "reason": "manifest_changed"},
+            "selective_executor_result": {"strategy": "metadata_only_module_enable"},
+            "selective_executor_error": "selective metadata-only path failed",
+            "state_capture_error": null,
+        })];
+
+        let summary = summarize(&entries, 1);
+
+        assert_eq!(summary.selective_executions, 0);
+        assert_eq!(summary.native_fallbacks, 1);
+    }
+
+    #[test]
+    fn rollout_reads_fields_written_by_run_report() {
+        let decision: crate::decision::Decision = serde_json::from_value(json!({
+            "action": "skip",
+            "reason": "manifest_match",
+            "manifest_hash": "m",
+            "state_manifest_hash": "m",
+            "file_manifest_match": true,
+            "db_hash": null,
+            "state_db_hash": null,
+            "db_state_match": null,
+            "db_error": null,
+            "changes": {"added": [], "changed": [], "removed": [],
+                        "missing_required_added": [], "missing_required_removed": []}
+        }))
+        .expect("decision");
+        let report = crate::report::RunReport::new(
+            crate::report::Operation::Upgrade,
+            false,
+            false,
+            false,
+            true,
+            true,
+            None,
+            Vec::new(),
+            decision,
+            Default::default(),
+        );
+        let value = serde_json::to_value(&report).expect("report json");
+
+        assert_eq!(
+            value["schema_version"],
+            json!(crate::report::REPORT_SCHEMA_VERSION)
+        );
+        for key in [
+            "state_load_error",
+            "native_error",
+            "state_capture_error",
+            "selective_executor_error",
+            "selective_executor_result",
+            "state_updated",
+            "allow_selective",
+        ] {
+            assert!(value.get(key).is_some(), "report is missing {key}");
+        }
+        let summary = summarize(&[value], 1);
+        assert_eq!(summary.enforced_skips, 1);
+    }
 }

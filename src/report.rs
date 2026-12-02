@@ -71,6 +71,7 @@ pub struct RunReport {
 }
 
 impl RunReport {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         operation: Operation,
         dry_run: bool,

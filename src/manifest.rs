@@ -297,13 +297,10 @@ fn resolve_php_path_expression(
             "$vendorDir" => resolved.push(vendor_dir),
             "__DIR__" => resolved.push(composer_dir),
             _ => {
-                if let Some(value) = parse_php_quoted_string(term) {
-                    let trimmed = value.trim_start_matches('/');
-                    if !trimmed.is_empty() {
-                        resolved.push(trimmed);
-                    }
-                } else {
-                    return None;
+                let value = parse_php_quoted_string(term)?;
+                let trimmed = value.trim_start_matches('/');
+                if !trimmed.is_empty() {
+                    resolved.push(trimmed);
                 }
             }
         }

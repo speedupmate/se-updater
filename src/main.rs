@@ -1,5 +1,6 @@
 mod changed_plan;
 mod cleanup;
+mod composer_lock;
 mod db;
 mod decision;
 mod doctor;
@@ -639,6 +640,8 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                             report.recurring_runtime_state.clone(),
                         ) {
                             let state_write_start = Instant::now();
+                            let (lock_baseline, config_baseline) =
+                                capture_baselines(&root, &manifest);
                             write_state(
                                 &root,
                                 &State::new_after_skip(
@@ -647,7 +650,8 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                                     recurring_plan,
                                     runtime_state,
                                     state.as_ref(),
-                                ),
+                                )
+                                .with_baselines(lock_baseline, config_baseline),
                             )?;
                             report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
                             report.state_updated = true;
@@ -717,6 +721,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
     let state_write_start = Instant::now();
+    let (lock_baseline, config_baseline) = capture_baselines(&root, &successful_manifest);
     write_state(
         &root,
         &State::new_with_native_output(
@@ -724,13 +729,29 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             successful_db_state,
             native_output,
             state.as_ref(),
-        ),
+        )
+        .with_baselines(lock_baseline, config_baseline),
     )?;
     report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
     report.state_updated = true;
 
     persist_report(&root, &mut report, total_start)?;
     Ok(())
+}
+
+/// Baselines recorded with every successful state. A failure to read them only means a later
+/// composer.lock change cannot be explained and runs native.
+fn capture_baselines(
+    root: &Path,
+    manifest: &Manifest,
+) -> (
+    Option<composer_lock::ComposerLockSnapshot>,
+    Option<std::collections::BTreeMap<String, String>>,
+) {
+    (
+        composer_lock::read_lock_snapshot(root).ok().flatten(),
+        recurring_runtime::recurring_config_inputs(root, manifest).ok(),
+    )
 }
 
 fn would_attempt_selective(
@@ -845,6 +866,7 @@ fn run_selective_metadata_path(
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
     let state_write_start = Instant::now();
+    let (lock_baseline, config_baseline) = capture_baselines(root, &successful_manifest);
     write_state(
         root,
         &State::new_after_selective(
@@ -854,7 +876,8 @@ fn run_selective_metadata_path(
             recurring_plan,
             runtime_state,
             previous_state,
-        ),
+        )
+        .with_baselines(lock_baseline, config_baseline),
     )?;
     report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
     report.state_updated = true;
@@ -1796,6 +1819,8 @@ mod tests {
             last_success_native_outputs: Vec::new(),
             last_success_recurring_plan: Some(plan),
             last_success_recurring_runtime_state: Some(runtime),
+            last_success_composer_lock: None,
+            last_success_config_inputs: None,
         }
     }
 

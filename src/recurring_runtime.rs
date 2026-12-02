@@ -3,7 +3,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::manifest::{Manifest, ManifestEntryKind};
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -375,6 +375,16 @@ pub fn planner_contract_hash() -> String {
 /// Hash of every recurring config input file in every registered module root, keyed by path.
 /// Absent files contribute nothing, so adding or removing one changes the hash.
 pub fn recurring_config_inputs_hash(root: &Path, manifest: &Manifest) -> Result<String> {
+    Ok(hash_config_inputs(&recurring_config_inputs(
+        root, manifest,
+    )?))
+}
+
+/// Each existing recurring config input file (root-relative path) with its blake3 content hash.
+pub fn recurring_config_inputs(
+    root: &Path,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, String>> {
     let module_roots = manifest
         .entries
         .iter()
@@ -396,18 +406,30 @@ pub fn recurring_config_inputs_hash(root: &Path, manifest: &Manifest) -> Result<
         paths.insert(Path::new(relative).to_path_buf());
     }
 
-    let mut hasher = blake3::Hasher::new();
+    let mut inputs = BTreeMap::new();
     for relative in paths {
         let absolute = root.join(&relative);
         if !absolute.is_file() {
             continue;
         }
         let contents = std::fs::read(&absolute).with_path(&absolute)?;
-        hasher.update(relative.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(blake3::hash(&contents).as_bytes());
+        inputs.insert(
+            relative.to_string_lossy().into_owned(),
+            blake3::hash(&contents).to_hex().to_string(),
+        );
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(inputs)
+}
+
+fn hash_config_inputs(inputs: &BTreeMap<String, String>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for (path, content_hash) in inputs {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(content_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 pub fn profile_payload_hash(profile_payload: Option<&str>) -> String {

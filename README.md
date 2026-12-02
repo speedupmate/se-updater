@@ -174,6 +174,16 @@ Behavior:
 - If cached native output for the requested generated-file mode is missing, native Magento runs once with live streamed output to refresh output-compatible state.
 - If the tool cannot prove safety, native Magento runs.
 
+### composer.lock Changes
+
+A `composer.lock` change no longer always forces native. `changed-plan` diffs the lock against the package baseline recorded with the last successful state and explains each changed package:
+
+- lock metadata only (`content-hash`, `stability-flags`, `platform`, ...), metapackages, and new libraries without `autoload.files`: no setup effect;
+- new `magento2-module` packages whose modules are all metadata-only: selective path;
+- updated `magento2-module` packages with no setup input, recurring config input or recurring handler under `vendor/<name>/` and unchanged `autoload.files`: no setup effect.
+
+Everything else (removals, updated libraries, themes, plugins, `magento2-library`, missing baseline, unknown lock fields) still runs native. A lock change with no setup effect is a skip (`manifest_change_explained`); the recurring plan is rebuilt when package code changed.
+
 ### Through `bin/magento` (companion module)
 
 `packages/magento2-spmt-se-updater` (`Spmt_SeUpdater`) keeps the normal command: once installed, `bin/magento setup:upgrade [--keep-generated]` runs this binary, `--standard` runs Magento's own command, and options only Magento implements bypass se-updater. se-updater's native fallback sets `SE_UPDATER_NATIVE=1` on its `bin/magento setup:upgrade` child so the companion steps aside instead of looping. Build the binary with this guard before installing the companion.
@@ -298,7 +308,7 @@ var/se-updater/locks/setup-upgrade.lock
 Safe failure behavior is intentional:
 
 - Missing or unreadable trusted state: native fallback.
-- Manifest changed: native fallback, unless every change is a metadata-only new module (selective path, see Changed Runs).
+- Manifest changed: native fallback, unless every change is a metadata-only new module (selective path, see Changed Runs) or an explained composer.lock change (see composer.lock Changes).
 - Required input missing: native fallback.
 - DB probe failed or DB setup state changed: native fallback.
 - Recurring handler unknown, uncertified, dirty and not bridge-executable: native fallback.
@@ -327,7 +337,7 @@ Run reports (`var/se-updater/last-decision.json`, `history.jsonl`) use report sc
 ## Current Verification
 
 ```text
-cargo test: 114 passed
+cargo test: 131 passed
 cargo clippy --all-targets: no warnings
 cargo fmt -- --check: passed
 synthesized selective output: byte-identical to recorded native setup:upgrade output, plain and coloured (unit tests)

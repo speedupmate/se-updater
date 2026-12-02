@@ -182,6 +182,21 @@ struct RunConfig {
     native_args: Vec<String>,
 }
 
+/// Prime always runs native Magento and never takes the selective path, so the state it
+/// records is a trusted native baseline.
+fn prime_run_config(command: PrimeCommand) -> RunConfig {
+    RunConfig {
+        operation: Operation::Prime,
+        keep_generated: command.keep_generated,
+        monitor: false,
+        force_native: true,
+        explain: command.explain,
+        dry_run: command.dry_run,
+        allow_selective: false,
+        native_args: command.native_args,
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error}");
@@ -273,19 +288,7 @@ fn run() -> Result<()> {
                 native_args: command.native_args,
             },
         )?,
-        Commands::Prime(command) => run_upgrade(
-            root,
-            RunConfig {
-                operation: Operation::Prime,
-                keep_generated: command.keep_generated,
-                monitor: false,
-                force_native: true,
-                explain: command.explain,
-                dry_run: command.dry_run,
-                allow_selective: false,
-                native_args: command.native_args,
-            },
-        )?,
+        Commands::Prime(command) => run_upgrade(root, prime_run_config(command))?,
         Commands::History(command) => print_history(&root, command)?,
         Commands::Doctor(command) => {
             let report = doctor::run_doctor(&root, command.require_state);
@@ -1487,6 +1490,261 @@ mod tests {
         let state = state_with_recurring(plan, runtime);
 
         assert!(cached_recurring_plan(Some(&state), &changed_runtime).is_none());
+    }
+
+    #[test]
+    fn prime_config_forces_native_and_disables_selective() {
+        let config = prime_run_config(PrimeCommand {
+            keep_generated: true,
+            explain: false,
+            dry_run: false,
+            native_args: Vec::new(),
+        });
+
+        assert_eq!(config.operation, Operation::Prime);
+        assert!(config.force_native);
+        assert!(!config.allow_selective);
+        assert!(!config.monitor);
+    }
+
+    #[test]
+    fn selective_attempt_requires_every_guard() {
+        let fixture = SelectiveFixture::new();
+        assert!(
+            fixture.attempt(&fixture.config(), Some(&fixture.db)),
+            "baseline fixture must qualify"
+        );
+
+        let mut config = fixture.config();
+        config.allow_selective = false;
+        assert!(
+            !fixture.attempt(&config, Some(&fixture.db)),
+            "allow_selective=false"
+        );
+
+        let mut config = fixture.config();
+        config.monitor = true;
+        assert!(!fixture.attempt(&config, Some(&fixture.db)), "monitor");
+
+        let mut config = fixture.config();
+        config.force_native = true;
+        assert!(!fixture.attempt(&config, Some(&fixture.db)), "force_native");
+
+        let mut config = fixture.config();
+        config.native_args = vec!["--safe-mode=1".to_string()];
+        assert!(
+            !fixture.attempt(&config, Some(&fixture.db)),
+            "extra native args"
+        );
+
+        let changed_db = db_state("other-db");
+        assert!(
+            !fixture.attempt(&fixture.config(), Some(&changed_db)),
+            "DB mismatch"
+        );
+        assert!(!fixture.attempt(&fixture.config(), None), "DB probe failed");
+
+        let mut no_baseline_db = fixture.state.clone();
+        no_baseline_db.last_success_db_state = None;
+        assert!(
+            !would_attempt_selective(
+                &fixture.config(),
+                &fixture.decision,
+                Some(&no_baseline_db),
+                Some(&fixture.db),
+                Some(&fixture.plan),
+            ),
+            "no stored DB state"
+        );
+
+        let mut native_plan = fixture.plan.clone();
+        native_plan.recommendation = ChangedPlanRecommendation::NativeFallback;
+        assert!(
+            !would_attempt_selective(
+                &fixture.config(),
+                &fixture.decision,
+                Some(&fixture.state),
+                Some(&fixture.db),
+                Some(&native_plan),
+            ),
+            "native recommendation"
+        );
+
+        let mut skip_decision = fixture.decision.clone();
+        skip_decision.action = DecisionAction::Skip;
+        skip_decision.reason = DecisionReason::ManifestMatch;
+        assert!(
+            !would_attempt_selective(
+                &fixture.config(),
+                &skip_decision,
+                Some(&fixture.state),
+                Some(&fixture.db),
+                Some(&fixture.plan),
+            ),
+            "not a manifest change"
+        );
+    }
+
+    #[test]
+    fn native_failure_leaves_state_untouched() {
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().canonicalize().expect("canonical root");
+        write(
+            &root,
+            "bin/magento",
+            "<?php fwrite(STDERR, \"native failed\\n\"); exit(3);\n",
+        );
+        write(
+            &root,
+            "app/etc/config.php",
+            "<?php return ['modules' => []];\n",
+        );
+        write(&root, "app/etc/env.php", "<?php return [];\n");
+        write(&root, "composer.lock", "{}\n");
+
+        let mut previous = State::new(manifest(), Some(db_state("baseline")));
+        previous.last_success_native_outputs = vec![NativeOutput {
+            keep_generated: true,
+            stdout: "cached".to_string(),
+            stderr: String::new(),
+        }];
+        state::write_state(&root, &previous).expect("seed state");
+        let before = std::fs::read(state::state_path(&root)).expect("state before");
+
+        let result = run_upgrade(
+            root.clone(),
+            RunConfig {
+                operation: Operation::Upgrade,
+                keep_generated: true,
+                monitor: false,
+                force_native: false,
+                explain: false,
+                dry_run: false,
+                allow_selective: true,
+                native_args: Vec::new(),
+            },
+        );
+
+        assert!(matches!(result, Err(Error::NativeExit(3))), "{result:?}");
+        let after = std::fs::read(state::state_path(&root)).expect("state after");
+        assert_eq!(
+            before, after,
+            "state.json must not change when native fails"
+        );
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(state::last_decision_path(&root)).expect("report"),
+        )
+        .expect("report json");
+        assert_eq!(report["native_exit_code"], serde_json::json!(3));
+        assert_eq!(report["state_updated"], serde_json::json!(false));
+    }
+
+    struct SelectiveFixture {
+        _temp: tempfile::TempDir,
+        state: State,
+        db: DbState,
+        decision: Decision,
+        plan: ChangedPlan,
+    }
+
+    impl SelectiveFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            write(
+                temp.path(),
+                "app/code/Acme/Foo/etc/module.xml",
+                "<config><module name=\"Acme_Foo\"/></config>",
+            );
+            let db = db_state("baseline");
+            let state = State::new(manifest(), Some(db.clone()));
+            let mut current = manifest();
+            current.manifest_hash = "changed".to_string();
+            current.entries = vec![
+                manifest::ManifestEntry {
+                    path: "app/code/Acme/Foo/registration.php".to_string(),
+                    kind: manifest::ManifestEntryKind::ModuleRegistration,
+                    size: 1,
+                    blake3: "a".to_string(),
+                },
+                manifest::ManifestEntry {
+                    path: "app/code/Acme/Foo/etc/module.xml".to_string(),
+                    kind: manifest::ManifestEntryKind::ModuleDeclaration,
+                    size: 1,
+                    blake3: "b".to_string(),
+                },
+            ];
+            let decision = decision::evaluate(&current, Some(&state), Some(&db), None);
+            assert_eq!(decision.reason, DecisionReason::ManifestChanged);
+            let plan = build_changed_plan(temp.path(), &current, Some(&state));
+            assert_eq!(
+                plan.recommendation,
+                ChangedPlanRecommendation::CandidateSelectiveFastPath
+            );
+            Self {
+                _temp: temp,
+                state,
+                db,
+                decision,
+                plan,
+            }
+        }
+
+        fn config(&self) -> RunConfig {
+            RunConfig {
+                operation: Operation::Upgrade,
+                keep_generated: true,
+                monitor: false,
+                force_native: false,
+                explain: false,
+                dry_run: false,
+                allow_selective: true,
+                native_args: Vec::new(),
+            }
+        }
+
+        fn attempt(&self, config: &RunConfig, db: Option<&DbState>) -> bool {
+            would_attempt_selective(
+                config,
+                &self.decision,
+                Some(&self.state),
+                db,
+                Some(&self.plan),
+            )
+        }
+    }
+
+    fn db_state(hash: &str) -> DbState {
+        let snapshot = |table: &str| db::DbTableSnapshot {
+            table: table.to_string(),
+            rows: 0,
+            hash: hash.to_string(),
+        };
+        DbState {
+            schema_version: 1,
+            captured_at_unix: 1,
+            hash: hash.to_string(),
+            connection: db::DbConnectionFingerprint {
+                resource: "default".to_string(),
+                database: "magento".to_string(),
+                table_prefix: String::new(),
+            },
+            setup_module: snapshot("setup_module"),
+            patch_list: snapshot("patch_list"),
+        }
+    }
+
+    fn write(root: &Path, relative: &str, contents: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(path, contents).expect("write");
     }
 
     fn state_with_recurring(plan: RecurringPlan, runtime: RecurringRuntimeState) -> State {

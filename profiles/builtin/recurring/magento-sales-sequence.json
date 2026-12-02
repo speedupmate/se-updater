@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\SalesSequence\\Setup\\Recurring",
       "mode": "sales_sequence_defaults_match",
+      "source_sha256": [
+        "ec6a9f47cbd8afe1eb04a30176247e18fc949b28233c20b6f5b2c7de0e778881"
+      ],
       "reason": "default sales sequence metadata rows already match native defaults"
     },
     {
@@ -14,6 +17,9 @@
       "kind": "data",
       "class_name": "Magento\\SalesSequence\\Setup\\RecurringData",
       "mode": "sales_sequence_defaults_match",
+      "source_sha256": [
+        "deb4e1be01e5c3ec19ac28a5e4b85e4b18aba377865238572be5f33feacee656"
+      ],
       "reason": "default sales sequence metadata rows already match native defaults"
     }
   ]

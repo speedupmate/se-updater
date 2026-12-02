@@ -7,6 +7,9 @@
       "kind": "data",
       "class_name": "Magento\\ConfigurableSampleData\\Setup\\RecurringData",
       "mode": "configurable_sample_data_indexers_current",
+      "source_sha256": [
+        "1bd52c25cf1bb5edcad3534a1a690f5ff6e2db992059e52b79eb7fd9fa13ede1"
+      ],
       "reason": "indexers are valid or stale-working and mview views have no backlog"
     }
   ]

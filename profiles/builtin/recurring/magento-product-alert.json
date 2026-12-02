@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\ProductAlert\\Setup\\Recurring",
       "mode": "external_fk_constraints_exist",
+      "source_sha256": [
+        "37319c094da29c17448c077feab31699ee9b4acf0c7e64240f43012e8d7a2de2"
+      ],
       "reason": "product alert external FK constraints already exist",
       "external_fk_constraints_exist": [
         {

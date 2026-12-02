@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\Cron\\Setup\\Recurring",
       "mode": "no_running_cron_rows",
+      "source_sha256": [
+        "6f8fd58686c77f20ffd5edbc3b2c37aa3b98ff591dc9de3b56765ca5ac70f9ee"
+      ],
       "reason": "no running cron rows require upgrade termination cleanup"
     }
   ]

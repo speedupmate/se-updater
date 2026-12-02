@@ -158,6 +158,38 @@ impl RecurringProfileFile {
         }
         for handler in &self.handlers {
             handler.validate(path)?;
+            self.validate_code_binding(handler, path)?;
+        }
+        Ok(())
+    }
+
+    /// A profile certifies specific code. Each handler must be bound either by source digests of
+    /// its handler file or by an exact package version pin. Development versions do not identify
+    /// code, so they also need digests.
+    fn validate_code_binding(&self, handler: &RecurringProfileHandler, path: &Path) -> Result<()> {
+        let has_digests = !handler.source_sha256.is_empty();
+        let pin = self.package.as_ref().filter(|package| {
+            !package.name.trim().is_empty() && !package.version.trim().is_empty()
+        });
+        if !has_digests && pin.is_none() {
+            return Err(Error::RecurringProfileInvalid {
+                path: path.to_path_buf(),
+                message: format!(
+                    "handler {} must declare source_sha256 or the profile must pin a package version",
+                    handler.class_name
+                ),
+            });
+        }
+        if let Some(package) = pin {
+            if is_development_version(&package.version) && !has_digests {
+                return Err(Error::RecurringProfileInvalid {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "handler {} is pinned to development version {} and must also declare source_sha256",
+                        handler.class_name, package.version
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -186,10 +218,83 @@ struct RecurringProfileHandler {
     config_fanout_equals: Option<ConfigFanoutPredicate>,
     #[serde(default)]
     external_fk_constraints_exist: Option<Vec<ExternalFkPredicateGroup>>,
+    #[serde(default)]
+    source_sha256: Vec<String>,
+}
+
+fn is_development_version(version: &str) -> bool {
+    version.starts_with("dev-") || version.ends_with("-dev")
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// Module-specific predicate modes model one Magento handler's behaviour and must not be
+/// attached to any other handler. Modes not listed here are generic.
+pub(crate) fn mode_binding(
+    mode: RecurringProfileMode,
+) -> Option<&'static [(&'static str, RecurringKind)]> {
+    use RecurringKind::{Data, Schema};
+    use RecurringProfileMode as M;
+    let binding: &'static [(&'static str, RecurringKind)] = match mode {
+        M::BridgeExecute | M::ConfigFanoutEquals | M::ExternalFkConstraintsExist => return None,
+        M::IndexerStateHashesAndMviewTriggersMatch => &[("Magento_Indexer", Schema)],
+        M::ThemeRegisteredAndDesignGridCurrent => &[("Magento_Theme", Data)],
+        M::CustomerGridFlatCurrent => &[("Magento_Customer", Data)],
+        M::NoRunningCronRows => &[("Magento_Cron", Schema)],
+        M::ServicesIdCloudConfigEmpty => &[("Magento_ServicesId", Data)],
+        M::SalesSequenceDefaultsMatch => &[
+            ("Magento_SalesSequence", Schema),
+            ("Magento_SalesSequence", Data),
+        ],
+        M::DataExporterFeedIndexersScheduled => &[("Magento_DataExporter", Schema)],
+        M::ConfiguredQueuesExist => &[("Magento_MysqlMq", Schema)],
+        M::NoAmqpTopologyResources => &[("Magento_Amqp", Schema)],
+        M::NoConfigBasedIntegrations => &[("Magento_Integration", Schema)],
+        M::ConfigurableSampleDataIndexersCurrent => &[("Magento_ConfigurableSampleData", Data)],
+        M::MessageQueuePoisonPillSql => &[("Magento_MessageQueue", Schema)],
+    };
+    Some(binding)
 }
 
 impl RecurringProfileHandler {
     fn validate(&self, path: &Path) -> Result<()> {
+        for digest in &self.source_sha256 {
+            if !is_sha256_hex(digest) {
+                return Err(Error::RecurringProfileInvalid {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "handler {} has invalid source_sha256 {:?}; expected 64 lowercase hex characters",
+                        self.class_name, digest
+                    ),
+                });
+            }
+        }
+        if let Some(allowed) = mode_binding(self.mode) {
+            if !allowed
+                .iter()
+                .any(|(module, kind)| self.module == *module && self.kind == *kind)
+            {
+                return Err(Error::RecurringProfileInvalid {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "mode {:?} is specific to {} and cannot be used for {} {:?}",
+                        self.mode,
+                        allowed
+                            .iter()
+                            .map(|(module, kind)| format!("{module} {kind:?}"))
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                        self.module,
+                        self.kind
+                    ),
+                });
+            }
+        }
         match self.mode {
             RecurringProfileMode::BridgeExecute => {}
             RecurringProfileMode::ConfigurableSampleDataIndexersCurrent => {}
@@ -269,6 +374,7 @@ impl RecurringProfileHandler {
             reason: self.reason.clone(),
             config_fanout_equals: self.config_fanout_equals.clone(),
             external_fk_constraints_exist: self.external_fk_constraints_exist.clone(),
+            source_sha256: self.source_sha256.clone(),
             profile: PlannerProfileMetadata {
                 name: profile.name.clone(),
                 path: normalize_path(path),
@@ -355,6 +461,20 @@ impl ConfigFanoutPredicate {
                 message: "config_fanout_equals method_prefix must not be empty".to_string(),
             });
         }
+        for (label, scope) in [
+            ("source_scope", &self.source_scope),
+            ("target_scope", &self.target_scope),
+        ] {
+            if !CONFIG_SCOPES.contains(&scope.as_str()) {
+                return Err(Error::RecurringProfileInvalid {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "config_fanout_equals {label} {scope:?} is not one of {}",
+                        CONFIG_SCOPES.join(", ")
+                    ),
+                });
+            }
+        }
         Ok(())
     }
 }
@@ -364,6 +484,8 @@ impl ConfigFanoutPredicate {
 enum ConfigFanoutMethodSource {
     MagentoPaymentMethods,
 }
+
+const CONFIG_SCOPES: &[&str] = &["default", "websites", "website", "stores", "store"];
 
 fn default_source_scope() -> String {
     "store".to_string()
@@ -387,6 +509,8 @@ struct PlannerProfileHandler {
     config_fanout_equals: Option<ConfigFanoutPredicate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     external_fk_constraints_exist: Option<Vec<ExternalFkPredicateGroup>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_sha256: Vec<String>,
     profile: PlannerProfileMetadata,
 }
 
@@ -492,6 +616,7 @@ mod tests {
                 "kind": "schema",
                 "class_name": "Magento\\MessageQueue\\Setup\\Recurring",
                 "mode": "message_queue_poison_pill_sql",
+                "source_sha256": ["0000000000000000000000000000000000000000000000000000000000000000"],
                 "reason": "native handler writes a new queue poison pill version after each setup:upgrade"
               }]
             }"#,
@@ -521,6 +646,7 @@ mod tests {
                 "kind": "schema",
                 "class_name": "Magento\\Catalog\\Setup\\Recurring",
                 "mode": "external_fk_constraints_exist",
+                "source_sha256": ["0000000000000000000000000000000000000000000000000000000000000000"],
                 "external_fk_constraints_exist": [{
                   "entity": "Magento\\Catalog\\Api\\Data\\CategoryInterface",
                   "relations": [["catalog_category_product", "category_id"]]
@@ -548,6 +674,162 @@ mod tests {
                 "category_id".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn every_shipped_profile_loads_and_validates() {
+        let profiles_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
+        let mut checked = 0;
+        for dir in ["builtin/recurring", "recurring"] {
+            for entry in fs::read_dir(profiles_root.join(dir)).expect("profile dir") {
+                let path = entry.expect("entry").path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    let profile = read_profile(&path)
+                        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                    checked += profile.handlers.len();
+                }
+            }
+        }
+        assert!(
+            checked >= 22,
+            "expected all shipped handlers, got {checked}"
+        );
+    }
+
+    #[test]
+    fn built_in_profiles_bind_every_handler_to_source_digests() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/builtin/recurring");
+        for entry in fs::read_dir(dir).expect("built-in dir") {
+            let path = entry.expect("entry").path();
+            let profile = read_profile(&path).expect("profile");
+            assert!(profile.package.is_none(), "{}", path.display());
+            for handler in &profile.handlers {
+                assert!(
+                    !handler.source_sha256.is_empty(),
+                    "{} {} has no source_sha256",
+                    path.display(),
+                    handler.class_name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unbound_handler_is_rejected() {
+        let error = load_single_profile(
+            r#"{"schema_version":1,"name":"p","handlers":[{
+              "module":"Magento_Cron","kind":"schema",
+              "class_name":"Magento\\Cron\\Setup\\Recurring","mode":"no_running_cron_rows"}]}"#,
+        );
+        assert!(error.contains("must declare source_sha256"), "{error}");
+    }
+
+    #[test]
+    fn development_pin_without_digest_is_rejected() {
+        let error = load_single_profile(
+            r#"{"schema_version":1,"name":"p",
+              "package":{"name":"acme/module-foo","version":"dev-main"},
+              "handlers":[{"module":"Acme_Foo","kind":"data",
+              "class_name":"Acme\\Foo\\Setup\\RecurringData","mode":"bridge_execute"}]}"#,
+        );
+        assert!(error.contains("development version"), "{error}");
+    }
+
+    #[test]
+    fn malformed_digest_is_rejected() {
+        let error = load_single_profile(
+            r#"{"schema_version":1,"name":"p","handlers":[{
+              "module":"Magento_Cron","kind":"schema",
+              "class_name":"Magento\\Cron\\Setup\\Recurring","mode":"no_running_cron_rows",
+              "source_sha256":["ABC"]}]}"#,
+        );
+        assert!(error.contains("invalid source_sha256"), "{error}");
+    }
+
+    #[test]
+    fn module_specific_mode_on_another_module_is_rejected() {
+        let error = load_single_profile(
+            r#"{"schema_version":1,"name":"p","handlers":[{
+              "module":"Acme_Foo","kind":"schema",
+              "class_name":"Acme\\Foo\\Setup\\Recurring","mode":"no_running_cron_rows",
+              "source_sha256":["0000000000000000000000000000000000000000000000000000000000000000"]}]}"#,
+        );
+        assert!(error.contains("is specific to Magento_Cron"), "{error}");
+    }
+
+    #[test]
+    fn every_module_specific_mode_accepts_its_own_module() {
+        let modes = [
+            RecurringProfileMode::IndexerStateHashesAndMviewTriggersMatch,
+            RecurringProfileMode::ThemeRegisteredAndDesignGridCurrent,
+            RecurringProfileMode::CustomerGridFlatCurrent,
+            RecurringProfileMode::NoRunningCronRows,
+            RecurringProfileMode::ServicesIdCloudConfigEmpty,
+            RecurringProfileMode::SalesSequenceDefaultsMatch,
+            RecurringProfileMode::DataExporterFeedIndexersScheduled,
+            RecurringProfileMode::ConfiguredQueuesExist,
+            RecurringProfileMode::NoAmqpTopologyResources,
+            RecurringProfileMode::NoConfigBasedIntegrations,
+            RecurringProfileMode::ConfigurableSampleDataIndexersCurrent,
+            RecurringProfileMode::MessageQueuePoisonPillSql,
+        ];
+        for mode in modes {
+            let binding = mode_binding(mode).expect("module-specific");
+            assert!(!binding.is_empty(), "{mode:?}");
+        }
+        for mode in [
+            RecurringProfileMode::BridgeExecute,
+            RecurringProfileMode::ConfigFanoutEquals,
+            RecurringProfileMode::ExternalFkConstraintsExist,
+        ] {
+            assert!(mode_binding(mode).is_none(), "{mode:?} should be generic");
+        }
+    }
+
+    #[test]
+    fn invalid_config_fanout_scope_is_rejected() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_installed_json(temp.path(), "adyen/module-payment", "10.10.1");
+        write_profile(
+            temp.path(),
+            &config_fanout_profile().replace(
+                r#""target_scope": "default""#,
+                r#""target_scope": "global""#,
+            ),
+        );
+
+        let error = load_profile_payload_handlers(temp.path())
+            .expect_err("invalid scope")
+            .to_string();
+        assert!(error.contains("target_scope"), "{error}");
+    }
+
+    #[test]
+    fn payload_carries_source_digests_to_planner() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let digest = "1".repeat(64);
+        write_built_in_profile(
+            temp.path(),
+            &format!(
+                r#"{{"schema_version":1,"name":"p","handlers":[{{
+                  "module":"Magento_Cron","kind":"schema",
+                  "class_name":"Magento\\Cron\\Setup\\Recurring","mode":"no_running_cron_rows",
+                  "source_sha256":["{digest}"]}}]}}"#
+            ),
+        );
+
+        let payload = recurring_profile_payload(temp.path())
+            .expect("payload")
+            .expect("some payload");
+        assert!(payload.contains(&format!(r#""source_sha256":["{digest}"]"#)));
+    }
+
+    fn load_single_profile(contents: &str) -> String {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_built_in_profile(temp.path(), contents);
+        load_profile_payload_handlers(temp.path())
+            .expect_err("profile should be rejected")
+            .to_string()
     }
 
     fn config_fanout_profile() -> &'static str {

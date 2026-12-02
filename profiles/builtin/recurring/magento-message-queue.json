@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\MessageQueue\\Setup\\Recurring",
       "mode": "message_queue_poison_pill_sql",
+      "source_sha256": [
+        "0e4f1411b7420d87f3226110a7f8b7a52659b915390f55cbcf96c7cb819971ff"
+      ],
       "reason": "native handler writes a new queue poison pill version after each setup:upgrade"
     }
   ]

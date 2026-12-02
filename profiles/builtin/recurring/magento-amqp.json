@@ -7,6 +7,9 @@
       "kind": "schema",
       "class_name": "Magento\\Amqp\\Setup\\Recurring",
       "mode": "no_amqp_topology_resources",
+      "source_sha256": [
+        "83c1f185280964dfeed592e25266ef64d7aac9e321e3116b9eb3392f979e2735"
+      ],
       "reason": "no AMQP topology resources require native broker installation attempt"
     }
   ]

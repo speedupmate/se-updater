@@ -38,12 +38,14 @@ if (!is_file($bootstrapPath)) {
 }
 require $bootstrapPath;
 
-$allowed = [
-    'Magento\\Theme\\Setup\\RecurringData' => 'data',
-    'Magento\\Indexer\\Setup\\Recurring' => 'schema',
-    'Magento\\MessageQueue\\Setup\\Recurring' => 'schema',
-    'Magento\\ConfigurableSampleData\\Setup\\RecurringData' => 'data',
-];
+$allowlistPayload = getenv('SE_UPDATER_BRIDGE_ALLOWLIST') ?: '';
+if ($allowlistPayload === '') {
+    se_updater_fail('missing bridge allowlist payload', 13);
+}
+$allowed = json_decode($allowlistPayload, true, 512, JSON_THROW_ON_ERROR);
+if (!is_array($allowed)) {
+    se_updater_fail('bridge allowlist payload must decode to an object', 14);
+}
 
 function se_updater_profile_bridge_allowed(array $handler): bool {
     $profile = $handler['profile'] ?? null;
@@ -61,7 +63,9 @@ try {
         $objectManager->get(\Magento\Framework\Module\Setup\Context::class)
     );
 
-    $executed = [];
+    // Validate and instantiate every handler before any install() runs. DDL commits implicitly,
+    // so a transaction cannot undo a partial run; failing before the first side effect can.
+    $prepared = [];
     foreach ($handlers as $handler) {
         if (($handler['action'] ?? '') !== 'requires_native') {
             continue;
@@ -75,14 +79,7 @@ try {
         if (!class_exists($className)) {
             se_updater_fail('recurring handler class does not exist: ' . $className, 22);
         }
-
-        $setup = $kind === 'schema' ? $schemaSetup : $dataSetup;
-        $version = $kind === 'schema'
-            ? ($moduleResource->getDbVersion($module) ?: '')
-            : ($moduleResource->getDataVersion($module) ?: '');
-        $context = new \Magento\Setup\Model\ModuleContext($version);
-
-        $handlerStart = microtime(true);
+        $instance = null;
         if (!$dryRun) {
             $instance = $objectManager->create($className);
             if ($kind === 'schema' && !$instance instanceof \Magento\Framework\Setup\InstallSchemaInterface) {
@@ -91,6 +88,20 @@ try {
             if ($kind === 'data' && !$instance instanceof \Magento\Framework\Setup\InstallDataInterface) {
                 se_updater_fail('data recurring handler does not implement InstallDataInterface: ' . $className, 24);
             }
+        }
+        $prepared[] = [$module, $kind, $className, $instance];
+    }
+
+    $executed = [];
+    foreach ($prepared as [$module, $kind, $className, $instance]) {
+        $setup = $kind === 'schema' ? $schemaSetup : $dataSetup;
+        $version = $kind === 'schema'
+            ? ($moduleResource->getDbVersion($module) ?: '')
+            : ($moduleResource->getDataVersion($module) ?: '');
+        $context = new \Magento\Setup\Model\ModuleContext($version);
+
+        $handlerStart = microtime(true);
+        if ($instance !== null) {
             $instance->install($setup, $context);
         }
         $elapsedMs = (int)round((microtime(true) - $handlerStart) * 1000);
@@ -218,11 +229,44 @@ echo json_encode([
 ], JSON_THROW_ON_ERROR);
 "#;
 
-const SUPPORTED_REQUIRES_NATIVE: &[(&str, RecurringKind)] = &[
-    ("Magento_Theme", RecurringKind::Data),
-    ("Magento_Indexer", RecurringKind::Schema),
-    ("Magento_ConfigurableSampleData", RecurringKind::Data),
+/// Magento-owned handlers the PHP bridge may execute when their predicate cannot prove clean.
+/// This is the only allowlist: the bridge script receives it as JSON.
+const BRIDGE_ALLOWLIST: &[(&str, RecurringKind, &str)] = &[
+    (
+        "Magento_Theme",
+        RecurringKind::Data,
+        "Magento\\Theme\\Setup\\RecurringData",
+    ),
+    (
+        "Magento_Indexer",
+        RecurringKind::Schema,
+        "Magento\\Indexer\\Setup\\Recurring",
+    ),
+    (
+        "Magento_ConfigurableSampleData",
+        RecurringKind::Data,
+        "Magento\\ConfigurableSampleData\\Setup\\RecurringData",
+    ),
+    (
+        "Magento_MessageQueue",
+        RecurringKind::Schema,
+        "Magento\\MessageQueue\\Setup\\Recurring",
+    ),
 ];
+
+fn bridge_allowlist_payload() -> Result<String> {
+    let map = BRIDGE_ALLOWLIST
+        .iter()
+        .map(|(_, kind, class_name)| {
+            let kind = match kind {
+                RecurringKind::Schema => "schema",
+                RecurringKind::Data => "data",
+            };
+            ((*class_name).to_string(), serde_json::Value::from(kind))
+        })
+        .collect::<serde_json::Map<_, _>>();
+    Ok(serde_json::to_string(&map)?)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecurringExecutorResult {
@@ -291,6 +335,7 @@ pub fn execute_recurring_handlers(
         .current_dir(root)
         .env("SE_UPDATER_ROOT", root)
         .env("SE_UPDATER_RECURRING_HANDLERS", payload)
+        .env("SE_UPDATER_BRIDGE_ALLOWLIST", bridge_allowlist_payload()?)
         .output()
         .map_err(Error::RecurringExecutorStart)?;
 
@@ -327,16 +372,14 @@ fn is_message_queue_handler(handler: &RecurringHandler) -> bool {
 }
 
 fn is_supported(handler: &RecurringHandler) -> bool {
-    SUPPORTED_REQUIRES_NATIVE
-        .iter()
-        .any(|(module, kind)| handler.module == *module && handler.kind == *kind)
-        || handler.profile.as_ref().is_some_and(|profile| {
-            matches!(
-                profile.mode,
-                RecurringProfileMode::BridgeExecute
-                    | RecurringProfileMode::MessageQueuePoisonPillSql
-            )
-        })
+    BRIDGE_ALLOWLIST.iter().any(|(module, kind, class_name)| {
+        handler.module == *module && handler.kind == *kind && handler.class_name == *class_name
+    }) || handler.profile.as_ref().is_some_and(|profile| {
+        matches!(
+            profile.mode,
+            RecurringProfileMode::BridgeExecute | RecurringProfileMode::MessageQueuePoisonPillSql
+        )
+    })
 }
 
 #[cfg(test)]
@@ -399,6 +442,66 @@ mod tests {
     }
 
     #[test]
+    fn bridge_allowlist_payload_matches_rust_allowlist() {
+        let payload: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&bridge_allowlist_payload().expect("payload")).expect("json");
+
+        assert_eq!(payload.len(), BRIDGE_ALLOWLIST.len());
+        for (_, kind, class_name) in BRIDGE_ALLOWLIST {
+            let expected = match kind {
+                RecurringKind::Schema => "schema",
+                RecurringKind::Data => "data",
+            };
+            assert_eq!(
+                payload.get(*class_name).and_then(|v| v.as_str()),
+                Some(expected)
+            );
+        }
+        assert!(payload.contains_key("Magento\\Indexer\\Setup\\Recurring"));
+    }
+
+    #[test]
+    fn allowlisted_module_with_unexpected_class_is_not_supported() {
+        let mut indexer = handler(
+            "Magento_Indexer",
+            RecurringKind::Schema,
+            RecurringAction::RequiresNative,
+        );
+        assert!(is_supported(&indexer));
+
+        indexer.class_name = "Vendor\\Override\\Recurring".to_string();
+        assert!(!is_supported(&indexer));
+    }
+
+    #[test]
+    fn unsupported_handler_is_rejected_before_php_runs() {
+        let plan = RecurringPlan {
+            schema_version: 1,
+            captured_at_unix: 1,
+            enabled_modules: 2,
+            handlers: vec![
+                handler(
+                    "Magento_Indexer",
+                    RecurringKind::Schema,
+                    RecurringAction::RequiresNative,
+                ),
+                handler(
+                    "Vendor_Module",
+                    RecurringKind::Data,
+                    RecurringAction::RequiresNative,
+                ),
+            ],
+            summary: Default::default(),
+        };
+
+        // A nonexistent root proves no PHP process is needed to reject the plan.
+        let error = execute_recurring_handlers(Path::new("/nonexistent"), &plan)
+            .expect_err("unsupported handler");
+        assert!(matches!(error, Error::RecurringExecutorUnsupported(_)));
+        assert!(error.to_string().contains("Vendor_Module"));
+    }
+
+    #[test]
     fn message_queue_only_plan_uses_direct_executor_script() {
         let message_queue = message_queue_handler(RecurringAction::RequiresNative);
         let handlers = vec![&message_queue];
@@ -430,7 +533,14 @@ mod tests {
         RecurringHandler {
             module: module.to_string(),
             kind,
-            class_name: format!("{}\\Setup\\Recurring", module.replace('_', "\\")),
+            class_name: format!(
+                "{}\\Setup\\{}",
+                module.replace('_', "\\"),
+                match kind {
+                    RecurringKind::Schema => "Recurring",
+                    RecurringKind::Data => "RecurringData",
+                }
+            ),
             path: format!("vendor/{module}/Setup/Recurring.php"),
             action,
             predicate: None,

@@ -43,15 +43,25 @@ impl NativeUpgrade {
     }
 }
 
-pub fn run_native_upgrade(root: &Path, upgrade: &NativeUpgrade) -> Result<NativeOutput> {
+/// Environment variable set on the native child so a Magento CLI companion that routes
+/// `setup:upgrade` to se-updater steps aside and Magento's own command runs.
+pub const NATIVE_GUARD_ENV: &str = "SE_UPDATER_NATIVE";
+
+fn native_command(root: &Path, upgrade: &NativeUpgrade) -> Command {
     let preview = upgrade.command_preview();
     let mut command = Command::new(&preview[0]);
     command
         .args(&preview[1..])
         .current_dir(root)
+        .env(NATIVE_GUARD_ENV, "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command
+}
+
+pub fn run_native_upgrade(root: &Path, upgrade: &NativeUpgrade) -> Result<NativeOutput> {
+    let mut command = native_command(root, upgrade);
 
     let mut child = command.spawn().map_err(Error::NativeStart)?;
     let stdout = child.stdout.take().expect("stdout is piped");
@@ -159,6 +169,25 @@ fn split_cleanup_section(stdout: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_child_carries_loop_guard() {
+        let command = native_command(
+            Path::new("/tmp"),
+            &NativeUpgrade {
+                keep_generated: true,
+                extra_args: Vec::new(),
+            },
+        );
+
+        let guard = command
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new(NATIVE_GUARD_ENV))
+            .and_then(|(_, value)| value);
+        assert_eq!(guard, Some(std::ffi::OsStr::new("1")));
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(args, ["bin/magento", "setup:upgrade", "--keep-generated"]);
+    }
 
     #[test]
     fn command_preview_includes_keep_generated_before_extra_args() {

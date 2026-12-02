@@ -481,7 +481,6 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 report.selective_executor_error = Some(format!(
                     "selective metadata-only path failed; executing native setup:upgrade: {error}"
                 ));
-                report.state_capture_error = report.selective_executor_error.clone();
             }
         } else {
             report.selective_executor_error = Some(

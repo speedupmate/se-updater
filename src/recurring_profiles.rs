@@ -1,9 +1,11 @@
 use crate::error::{Error, IoContext, Result};
+use crate::manifest::{Manifest, ManifestEntryKind};
 use crate::recurring::{
     RecurringKind, RecurringPlan, RecurringProfileMode, RecurringProfilePackage,
 };
 use crate::util::normalize_path;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,6 +69,140 @@ fn load_profile_payload_handlers(root: &Path) -> Result<Vec<PlannerProfileHandle
     }
 
     Ok(handlers)
+}
+
+/// Certification status of one profile handler against the installed code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileCertificationStatus {
+    /// The profile applies and binds the installed handler.
+    Certified,
+    /// The handler file digest is not in the profile's source_sha256.
+    SourceMismatch,
+    /// The profile pins a package version that is not the installed one.
+    PackageMismatch,
+    /// No registered module root provides this handler; the profile is not applicable.
+    NotInstalled,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileCertification {
+    pub profile: String,
+    pub profile_path: String,
+    pub module: String,
+    pub kind: RecurringKind,
+    pub class_name: String,
+    pub mode: RecurringProfileMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<RecurringProfilePackage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handler_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<String>,
+    pub certified_sha256: Vec<String>,
+    pub status: ProfileCertificationStatus,
+}
+
+/// Checks every profile handler against the installed code without bootstrapping Magento.
+/// Invalid profiles are returned as errors, exactly as the recurring gate would see them.
+pub fn certify_profiles(root: &Path, manifest: &Manifest) -> Result<Vec<ProfileCertification>> {
+    let installed_packages = read_installed_packages(root)?;
+    let module_roots = module_roots_by_name(root, manifest);
+    let mut certifications = Vec::new();
+
+    for path in discover_profile_files(root)? {
+        let profile = read_profile(&path)?;
+        let installed_version = profile
+            .package
+            .as_ref()
+            .and_then(|package| installed_packages.get(&package.name).cloned());
+        for handler in &profile.handlers {
+            let handler_path = module_roots.get(&handler.module).map(|module_root| {
+                module_root.join(match handler.kind {
+                    RecurringKind::Schema => "Setup/Recurring.php",
+                    RecurringKind::Data => "Setup/RecurringData.php",
+                })
+            });
+            let current_sha256 = handler_path
+                .as_ref()
+                .filter(|path| path.is_file())
+                .map(|path| sha256_file(path))
+                .transpose()?;
+            let status = certification_status(
+                &profile,
+                handler,
+                installed_version.as_deref(),
+                current_sha256.as_deref(),
+            );
+            certifications.push(ProfileCertification {
+                profile: profile.name.clone(),
+                profile_path: normalize_path(&path),
+                module: handler.module.clone(),
+                kind: handler.kind,
+                class_name: handler.class_name.clone(),
+                mode: handler.mode,
+                package: profile.package.clone(),
+                installed_version: installed_version.clone(),
+                handler_path: handler_path
+                    .filter(|path| path.is_file())
+                    .map(|path| normalize_path(&crate::util::relative_path(root, &path))),
+                current_sha256,
+                certified_sha256: handler.source_sha256.clone(),
+                status,
+            });
+        }
+    }
+
+    Ok(certifications)
+}
+
+fn certification_status(
+    profile: &RecurringProfileFile,
+    handler: &RecurringProfileHandler,
+    installed_version: Option<&str>,
+    current_sha256: Option<&str>,
+) -> ProfileCertificationStatus {
+    let Some(current_sha256) = current_sha256 else {
+        return ProfileCertificationStatus::NotInstalled;
+    };
+    if let Some(package) = &profile.package {
+        if installed_version != Some(package.version.as_str()) {
+            return ProfileCertificationStatus::PackageMismatch;
+        }
+    }
+    if !handler.source_sha256.is_empty()
+        && !handler
+            .source_sha256
+            .iter()
+            .any(|digest| digest == current_sha256)
+    {
+        return ProfileCertificationStatus::SourceMismatch;
+    }
+    ProfileCertificationStatus::Certified
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).with_path(path)?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn module_roots_by_name(root: &Path, manifest: &Manifest) -> BTreeMap<String, PathBuf> {
+    manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == ManifestEntryKind::ModuleRegistration)
+        .filter_map(|entry| {
+            let module_root = root.join(&entry.path).parent()?.to_path_buf();
+            let xml = fs::read_to_string(module_root.join("etc/module.xml")).ok()?;
+            let marker = "<module name=\"";
+            let start = xml.find(marker)? + marker.len();
+            let end = xml[start..].find('"')? + start;
+            Some((xml[start..end].to_string(), module_root))
+        })
+        .collect()
 }
 
 fn discover_profile_files(root: &Path) -> Result<Vec<PathBuf>> {
@@ -822,6 +958,149 @@ mod tests {
             .expect("payload")
             .expect("some payload");
         assert!(payload.contains(&format!(r#""source_sha256":["{digest}"]"#)));
+    }
+
+    #[test]
+    fn certification_reports_each_status() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let handler = "<?php class Recurring {}\n";
+        write_module(root, "app/code/Magento/Cron", "Magento_Cron", Some(handler));
+        write_module(
+            root,
+            "app/code/Magento/Indexer",
+            "Magento_Indexer",
+            Some(handler),
+        );
+        write_installed_json(root, "adyen/module-payment", "11.1.0");
+        let good =
+            sha256_file(&root.join("app/code/Magento/Cron/Setup/Recurring.php")).expect("digest");
+        write_named_built_in_profile(
+            root,
+            "cron.json",
+            &format!(
+                r#"{{"schema_version":1,"name":"cron","handlers":[{{"module":"Magento_Cron","kind":"schema",
+                "class_name":"Magento\\Cron\\Setup\\Recurring","mode":"no_running_cron_rows",
+                "source_sha256":["{good}"]}}]}}"#
+            ),
+        );
+        write_named_built_in_profile(
+            root,
+            "indexer.json",
+            &format!(
+                r#"{{"schema_version":1,"name":"indexer","handlers":[{{"module":"Magento_Indexer","kind":"schema",
+                "class_name":"Magento\\Indexer\\Setup\\Recurring",
+                "mode":"indexer_state_hashes_and_mview_triggers_match",
+                "source_sha256":["{}"]}}]}}"#,
+                "0".repeat(64)
+            ),
+        );
+        write_named_built_in_profile(
+            root,
+            "theme.json",
+            &format!(
+                r#"{{"schema_version":1,"name":"theme","handlers":[{{"module":"Magento_Theme","kind":"data",
+                "class_name":"Magento\\Theme\\Setup\\RecurringData",
+                "mode":"theme_registered_and_design_grid_current",
+                "source_sha256":["{}"]}}]}}"#,
+                "0".repeat(64)
+            ),
+        );
+        write_profile(root, config_fanout_profile());
+        write_module(root, "vendor/adyen/module-payment", "Adyen_Payment", None);
+        std::fs::write(
+            root.join("vendor/adyen/module-payment/Setup/RecurringData.php"),
+            handler,
+        )
+        .expect("adyen handler");
+
+        let manifest = manifest_with_registrations(&[
+            "app/code/Magento/Cron/registration.php",
+            "app/code/Magento/Indexer/registration.php",
+            "vendor/adyen/module-payment/registration.php",
+        ]);
+        let results = certify_profiles(root, &manifest).expect("certifications");
+        let status = |module: &str| {
+            results
+                .iter()
+                .find(|result| result.module == module)
+                .map(|result| result.status.clone())
+                .expect("module present")
+        };
+
+        assert_eq!(
+            status("Magento_Cron"),
+            ProfileCertificationStatus::Certified
+        );
+        assert_eq!(
+            status("Magento_Indexer"),
+            ProfileCertificationStatus::SourceMismatch
+        );
+        assert_eq!(
+            status("Magento_Theme"),
+            ProfileCertificationStatus::NotInstalled
+        );
+        assert_eq!(
+            status("Adyen_Payment"),
+            ProfileCertificationStatus::PackageMismatch
+        );
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("abc.txt");
+        fs::write(&path, "abc").expect("write");
+        assert_eq!(
+            sha256_file(&path).expect("digest"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    fn write_module(root: &Path, module_root: &str, name: &str, recurring: Option<&str>) {
+        let dir = root.join(module_root);
+        fs::create_dir_all(dir.join("etc")).expect("etc");
+        fs::create_dir_all(dir.join("Setup")).expect("setup");
+        fs::write(dir.join("registration.php"), "<?php\n").expect("registration");
+        fs::write(
+            dir.join("etc/module.xml"),
+            format!(r#"<config><module name="{name}"/></config>"#),
+        )
+        .expect("module xml");
+        if let Some(contents) = recurring {
+            fs::write(dir.join("Setup/Recurring.php"), contents).expect("recurring");
+        }
+    }
+
+    fn write_named_built_in_profile(root: &Path, file: &str, contents: &str) {
+        let dir = root.join("rust/se-updater/profiles/builtin/recurring");
+        fs::create_dir_all(&dir).expect("create built-in profile dir");
+        fs::write(dir.join(file), contents).expect("write built-in profile");
+    }
+
+    fn manifest_with_registrations(paths: &[&str]) -> Manifest {
+        Manifest {
+            schema_version: crate::manifest::MANIFEST_SCHEMA_VERSION,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            generated_at_unix: 0,
+            root: "/tmp".to_string(),
+            manifest_hash: "m".to_string(),
+            entries: paths
+                .iter()
+                .map(|path| crate::manifest::ManifestEntry {
+                    path: path.to_string(),
+                    kind: ManifestEntryKind::ModuleRegistration,
+                    size: 1,
+                    blake3: "x".to_string(),
+                })
+                .collect(),
+            missing_required: Vec::new(),
+            stats: crate::manifest::ManifestStats {
+                entries: paths.len(),
+                missing_required: 0,
+                bytes_hashed: 0,
+            },
+        }
     }
 
     fn load_single_profile(contents: &str) -> String {

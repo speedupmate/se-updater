@@ -33,7 +33,7 @@ use recurring::{RecurringAction, RecurringHandler, RecurringPlan};
 use recurring_executor::{can_execute_plan, execute_recurring_handlers, has_handlers_to_execute};
 use recurring_profiles::{
     build_recurring_plan_with_profile_payload, build_recurring_plan_with_profiles,
-    recurring_profile_payload,
+    certify_profiles, recurring_profile_payload, ProfileCertification, ProfileCertificationStatus,
 };
 use recurring_runtime::{
     profile_payload_hash, read_recurring_runtime_state, RecurringRuntimeState, RuntimeKeyInputs,
@@ -71,6 +71,8 @@ enum Commands {
     Doctor(DoctorCommand),
     Rollout(RolloutCommand),
     RecurringPlan(RecurringPlanCommand),
+    /// Validate recurring profiles and check each handler's certification against installed code.
+    Profiles(StatusCommand),
 }
 
 #[derive(Debug, Args)]
@@ -294,6 +296,29 @@ fn run() -> Result<()> {
             }
         }
         Commands::Rollout(command) => print_rollout(&root, command)?,
+        Commands::Profiles(command) => {
+            let manifest = build_manifest(&root)?;
+            let certifications = certify_profiles(&root, &manifest)?;
+            if command.json {
+                print_json(&certifications, false)?;
+            } else {
+                print_profile_certifications(&certifications);
+            }
+            let uncertified = certifications
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item.status,
+                        ProfileCertificationStatus::SourceMismatch
+                            | ProfileCertificationStatus::PackageMismatch
+                    )
+                })
+                .count();
+            if uncertified > 0 {
+                eprintln!("se-updater: {uncertified} profiled handler(s) are not certified for the installed code");
+                std::process::exit(2);
+            }
+        }
         Commands::RecurringPlan(command) if command.runtime => {
             let manifest = build_manifest(&root)?;
             let profile_payload = recurring_profile_payload(&root)?;
@@ -1038,6 +1063,38 @@ fn print_rollout(root: &Path, command: RolloutCommand) -> Result<()> {
     print_counts("reason_counts", &summary.reason_counts);
     print_counts("would_reason_counts", &summary.would_reason_counts);
     Ok(())
+}
+
+fn print_profile_certifications(certifications: &[ProfileCertification]) {
+    println!("profiled_handlers: {}", certifications.len());
+    for item in certifications {
+        let status = match item.status {
+            ProfileCertificationStatus::Certified => "certified",
+            ProfileCertificationStatus::SourceMismatch => "source_mismatch",
+            ProfileCertificationStatus::PackageMismatch => "package_mismatch",
+            ProfileCertificationStatus::NotInstalled => "not_installed",
+        };
+        println!(
+            "  - {status}: {} {:?} ({:?}) profile={}",
+            item.module, item.kind, item.mode, item.profile
+        );
+        if let Some(package) = &item.package {
+            println!(
+                "      package: {} pinned={} installed={}",
+                package.name,
+                package.version,
+                item.installed_version.as_deref().unwrap_or("none")
+            );
+        }
+        if item.status != ProfileCertificationStatus::Certified {
+            if let Some(path) = &item.handler_path {
+                println!("      handler: {path}");
+            }
+            if let Some(digest) = &item.current_sha256 {
+                println!("      current_sha256: {digest}");
+            }
+        }
+    }
 }
 
 fn print_counts(label: &str, counts: &std::collections::BTreeMap<String, usize>) {

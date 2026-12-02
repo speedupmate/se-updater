@@ -461,10 +461,24 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         None
     };
 
+    // A composer.lock change explained package by package needs no native setup. It still
+    // passes the recurring gate, with a fresh plan because vendor code changed.
+    let explained_skip = would_attempt_explained_skip(
+        &config,
+        &decision,
+        state.as_ref(),
+        db_state.as_ref(),
+        changed_plan.as_ref(),
+    );
+    if explained_skip {
+        decision = decision::explained_change_skip(decision);
+    }
+
     let recurring_gate = if config.force_native || native_upgrade.has_extra_args() {
         RecurringGateResult::skipped(decision)
     } else {
-        apply_recurring_gate(&root, &manifest, decision, state.as_ref())
+        let plan_cache_state = if explained_skip { None } else { state.as_ref() };
+        apply_recurring_gate(&root, &manifest, decision, plan_cache_state)
     };
     decision = if config.monitor {
         decision::monitor_decision(recurring_gate.decision)
@@ -778,6 +792,34 @@ fn would_attempt_selective(
     };
     if plan.recommendation != ChangedPlanRecommendation::CandidateSelectiveFastPath
         || metadata_only_module_names(plan).is_none()
+    {
+        return false;
+    }
+
+    db_state_matches_baseline(state, db_state)
+}
+
+fn would_attempt_explained_skip(
+    config: &RunConfig,
+    decision: &Decision,
+    state: Option<&State>,
+    db_state: Option<&DbState>,
+    changed_plan: Option<&ChangedPlan>,
+) -> bool {
+    if !config.allow_selective
+        || config.monitor
+        || config.force_native
+        || !config.native_args.is_empty()
+    {
+        return false;
+    }
+    if decision.action != DecisionAction::NativeFallback
+        || decision.reason != DecisionReason::ManifestChanged
+    {
+        return false;
+    }
+    if changed_plan.map(|plan| plan.recommendation)
+        != Some(ChangedPlanRecommendation::NoSetupChange)
     {
         return false;
     }
@@ -1396,6 +1438,23 @@ fn print_changed_plan(plan: &ChangedPlan) {
         &plan.summary.recommendation_counts,
     );
 
+    if let Some(lock) = &plan.composer_lock {
+        println!("composer_lock_explained: {}", lock.explained);
+        for package in &lock.packages {
+            println!(
+                "  - {} {} ({}): {:?} - {}",
+                package.change,
+                package.package,
+                package.package_type,
+                package.verdict,
+                package.reason
+            );
+        }
+        for blocker in &lock.blockers {
+            println!("  blocker: {blocker}");
+        }
+    }
+
     if plan.global_changes.is_empty() {
         println!("global_changes: none");
     } else {
@@ -1641,6 +1700,59 @@ mod tests {
             ),
             "not a manifest change"
         );
+    }
+
+    #[test]
+    fn explained_skip_requires_every_guard() {
+        let fixture = SelectiveFixture::new();
+        let mut plan = fixture.plan.clone();
+        plan.recommendation = ChangedPlanRecommendation::NoSetupChange;
+        let attempt = |config: &RunConfig, db: Option<&DbState>, plan: &ChangedPlan| {
+            would_attempt_explained_skip(
+                config,
+                &fixture.decision,
+                Some(&fixture.state),
+                db,
+                Some(plan),
+            )
+        };
+
+        assert!(
+            attempt(&fixture.config(), Some(&fixture.db), &plan),
+            "baseline qualifies"
+        );
+
+        let mut config = fixture.config();
+        config.allow_selective = false;
+        assert!(
+            !attempt(&config, Some(&fixture.db), &plan),
+            "allow_selective=false"
+        );
+        let mut config = fixture.config();
+        config.monitor = true;
+        assert!(!attempt(&config, Some(&fixture.db), &plan), "monitor");
+        let mut config = fixture.config();
+        config.force_native = true;
+        assert!(!attempt(&config, Some(&fixture.db), &plan), "force_native");
+        let mut config = fixture.config();
+        config.native_args = vec!["--safe-mode=1".to_string()];
+        assert!(
+            !attempt(&config, Some(&fixture.db), &plan),
+            "extra native args"
+        );
+        assert!(
+            !attempt(&fixture.config(), Some(&db_state("other")), &plan),
+            "DB mismatch"
+        );
+        assert!(!attempt(&fixture.config(), None, &plan), "DB probe failed");
+        assert!(
+            !attempt(&fixture.config(), Some(&fixture.db), &fixture.plan),
+            "selective candidate is not an explained skip"
+        );
+
+        let skip = decision::explained_change_skip(fixture.decision.clone());
+        assert_eq!(skip.action, DecisionAction::Skip);
+        assert_eq!(skip.reason, DecisionReason::ManifestChangeExplained);
     }
 
     #[test]

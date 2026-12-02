@@ -611,6 +611,7 @@ mod tests {
                 blockers: Vec::new(),
             }],
             summary: ChangedPlanSummary::default(),
+            composer_lock: None,
         }
     }
 

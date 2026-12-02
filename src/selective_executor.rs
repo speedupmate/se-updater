@@ -213,10 +213,17 @@ pub fn synthesize_native_output(
     }
     stdout.push_str(template.tail);
 
+    // Colours come from the recorded native output, so synthesized lines look like native's.
+    let stdout_ansi = cached
+        .stdout_ansi
+        .as_deref()
+        .map(|template| crate::native::restyle(&stdout, template));
     Ok(NativeOutput {
         keep_generated: cached.keep_generated,
         stdout,
         stderr: cached.stderr.clone(),
+        stdout_ansi,
+        stderr_ansi: cached.stderr_ansi.clone(),
     })
 }
 
@@ -395,6 +402,7 @@ mod tests {
             )
             .to_string(),
             stderr: "".to_string(),
+            ..Default::default()
         };
         let module_order = vec!["Acme_Foo".to_string(), "Acme_Bar".to_string()];
         let plan = recurring_plan(vec![
@@ -427,6 +435,7 @@ mod tests {
             )
             .to_string(),
             stderr: String::new(),
+            ..Default::default()
         };
         let error = synthesize_native_output(&cached, &[], &recurring_plan(Vec::new()))
             .expect_err("interleaved output");
@@ -446,6 +455,7 @@ mod tests {
             keep_generated: true,
             stdout: NATIVE_FIXTURE.replace(&module_line, ""),
             stderr: String::new(),
+            ..Default::default()
         };
         let (module_order, schema_recurring, data_recurring) =
             parse_native_sections(NATIVE_FIXTURE);
@@ -479,6 +489,7 @@ mod tests {
             keep_generated: false,
             stdout: "[SUCCESS]: Cache cleared successfully\n".to_string(),
             stderr: String::new(),
+            ..Default::default()
         };
         let error = synthesize_native_output(&cached, &[], &recurring_plan(Vec::new()))
             .expect_err("missing markers");

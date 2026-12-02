@@ -99,6 +99,7 @@ pub enum ChangedModuleRecommendation {
 #[serde(rename_all = "snake_case")]
 pub enum ChangedModuleClassification {
     MetadataOnlyNewModule,
+    ModuleMoved,
     ModuleRemoved,
     SetupChanged,
     SetupVersionChanged,
@@ -215,13 +216,18 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
             }),
     );
 
-    let modules = modules
+    let mut modules = modules
         .into_values()
         .map(|module| classify_module_change(root, module))
         .collect::<Vec<_>>();
-    let recommendation = if modules.iter().all(|module| {
-        module.recommendation == ChangedModuleRecommendation::CandidateMetadataOnlyFastPath
-    }) && global_changes.is_empty()
+    mark_moved_modules(&mut modules);
+    // An empty module list must not count as "all modules are candidates": a changed manifest
+    // hash with no attributable diff is unexplained and stays native.
+    let recommendation = if !modules.is_empty()
+        && modules.iter().all(|module| {
+            module.recommendation == ChangedModuleRecommendation::CandidateMetadataOnlyFastPath
+        })
+        && global_changes.is_empty()
     {
         ChangedPlanRecommendation::CandidateSelectiveFastPath
     } else {
@@ -246,6 +252,7 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
 fn classification_key(classification: ChangedModuleClassification) -> &'static str {
     match classification {
         ChangedModuleClassification::MetadataOnlyNewModule => "metadata_only_new_module",
+        ChangedModuleClassification::ModuleMoved => "module_moved",
         ChangedModuleClassification::ModuleRemoved => "module_removed",
         ChangedModuleClassification::SetupChanged => "setup_changed",
         ChangedModuleClassification::SetupVersionChanged => "setup_version_changed",
@@ -334,6 +341,10 @@ fn classify_module_change(root: &Path, group: GroupedModuleChange) -> ChangedMod
         }
         ChangedModuleClassification::ModuleRemoved => {
             blockers.push("module removal requires native fallback".to_string());
+            ChangedModuleRecommendation::NativeFallback
+        }
+        ChangedModuleClassification::ModuleMoved => {
+            blockers.push(MODULE_MOVED_BLOCKER.to_string());
             ChangedModuleRecommendation::NativeFallback
         }
         ChangedModuleClassification::ModuleDeclarationChanged => {
@@ -427,10 +438,52 @@ fn classify_inputs(
     ChangedModuleClassification::Unknown
 }
 
+const MODULE_MOVED_BLOCKER: &str =
+    "module root moved; the same module name was removed from one root and added at another";
+
+/// A module that moved between roots shows up as one removed root and one added root with the
+/// same module name. Label both halves so reports say what happened; both stay native.
+fn mark_moved_modules(modules: &mut [ChangedModule]) {
+    let removed = modules
+        .iter()
+        .filter(|module| module.classification == ChangedModuleClassification::ModuleRemoved)
+        .map(|module| module.module.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let added = modules
+        .iter()
+        .filter(|module| {
+            module.classification != ChangedModuleClassification::ModuleRemoved
+                && module
+                    .changes
+                    .iter()
+                    .all(|input| input.change == ChangedInputChange::Added)
+        })
+        .map(|module| module.module.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+
+    for module in modules.iter_mut() {
+        let is_removed_half = module.classification == ChangedModuleClassification::ModuleRemoved
+            && added.contains(&module.module);
+        let is_added_half = module.classification != ChangedModuleClassification::ModuleRemoved
+            && removed.contains(&module.module)
+            && module
+                .changes
+                .iter()
+                .all(|input| input.change == ChangedInputChange::Added);
+        if is_removed_half || is_added_half {
+            module.classification = ChangedModuleClassification::ModuleMoved;
+            module.recommendation = ChangedModuleRecommendation::NativeFallback;
+            module.blockers = vec![MODULE_MOVED_BLOCKER.to_string()];
+        }
+    }
+}
+
+/// Fails closed: an unreadable declaration is treated as declaring setup_version so the module
+/// is never classified as metadata-only.
 fn module_declaration_has_setup_version(root: &Path, module_root: &str) -> bool {
     std::fs::read_to_string(root.join(module_root).join("etc/module.xml"))
         .map(|contents| contents.contains("setup_version"))
-        .unwrap_or(false)
+        .unwrap_or(true)
 }
 
 #[derive(Debug, Clone)]
@@ -473,12 +526,31 @@ fn module_name_for_root(root: &Path, module_root: &str) -> Option<String> {
     Some(xml[start..end].to_string())
 }
 
+/// Name used when etc/module.xml cannot be read, usually because the module was removed.
 fn fallback_module_name(module_root: &str) -> String {
     let parts = module_root.split('/').collect::<Vec<_>>();
     if parts.len() >= 4 && parts[0] == "app" && parts[1] == "code" {
         return format!("{}_{}", parts[2], parts[3]);
     }
-    parts.last().copied().unwrap_or("unknown").replace('-', "_")
+    let last = parts.last().copied().unwrap_or("unknown");
+    if looks_like_module_name(last) {
+        return last.to_string();
+    }
+    if parts.len() >= 3 && parts[0] == "vendor" {
+        return format!("{}/{}", parts[1], parts[2]);
+    }
+    last.replace('-', "_")
+}
+
+fn looks_like_module_name(value: &str) -> bool {
+    let Some((vendor, module)) = value.split_once('_') else {
+        return false;
+    };
+    let valid = |part: &str| {
+        part.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && part.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    valid(vendor) && valid(module)
 }
 
 fn entry_map(entries: &[ManifestEntry]) -> BTreeMap<String, &ManifestEntry> {
@@ -495,6 +567,8 @@ mod tests {
 
     #[test]
     fn classifies_metadata_only_new_module_as_selective_candidate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_module_xml(temp.path(), "app/code/Acme/Foo", "Acme_Foo", false);
         let previous = manifest("old", vec![]);
         let current = manifest(
             "new",
@@ -511,7 +585,7 @@ mod tests {
         );
         let state = State::new(previous, None);
 
-        let plan = build_changed_plan(Path::new("/tmp/magento"), &current, Some(&state));
+        let plan = build_changed_plan(temp.path(), &current, Some(&state));
 
         assert_eq!(plan.status, ChangedPlanStatus::Changed);
         assert_eq!(
@@ -606,6 +680,281 @@ mod tests {
         assert_eq!(plan.status, ChangedPlanStatus::Clean);
         assert_eq!(plan.recommendation, ChangedPlanRecommendation::NoAction);
         assert!(plan.modules.is_empty());
+    }
+
+    #[test]
+    fn unexplained_hash_change_with_empty_diff_stays_native() {
+        let entries = vec![entry(
+            "app/code/Acme/Foo/registration.php",
+            ManifestEntryKind::ModuleRegistration,
+        )];
+        let previous = manifest("old", entries.clone());
+        let current = manifest("new", entries);
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(Path::new("/nonexistent"), &current, Some(&state));
+
+        assert_eq!(plan.status, ChangedPlanStatus::Changed);
+        assert!(plan.modules.is_empty());
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+    }
+
+    #[test]
+    fn unreadable_module_declaration_fails_closed() {
+        let previous = manifest("old", vec![]);
+        let current = manifest("new", new_module_entries("app/code/Acme/Foo"));
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(Path::new("/nonexistent"), &current, Some(&state));
+
+        assert_eq!(
+            plan.modules[0].classification,
+            ChangedModuleClassification::SetupVersionChanged
+        );
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+    }
+
+    #[test]
+    fn module_moving_between_roots_is_classified_as_moved() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_module_xml(temp.path(), "vendor/spmt/foo/src", "Spmt_Foo", false);
+        let previous = manifest("old", new_module_entries("app/code/Spmt/Foo"));
+        let current = manifest("new", new_module_entries("vendor/spmt/foo/src"));
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(temp.path(), &current, Some(&state));
+
+        assert_eq!(plan.modules.len(), 2);
+        for module in &plan.modules {
+            assert_eq!(module.module, "Spmt_Foo");
+            assert_eq!(
+                module.classification,
+                ChangedModuleClassification::ModuleMoved
+            );
+            assert_eq!(
+                module.recommendation,
+                ChangedModuleRecommendation::NativeFallback
+            );
+        }
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+        assert_eq!(
+            plan.summary.classification_counts.get("module_moved"),
+            Some(&2)
+        );
+    }
+
+    #[test]
+    fn removed_vendor_module_is_labelled_by_package_path() {
+        let previous = manifest("old", new_module_entries("vendor/acme/some-package/src"));
+        let current = manifest("new", vec![]);
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(Path::new("/nonexistent"), &current, Some(&state));
+
+        assert_eq!(plan.modules[0].module, "acme/some-package");
+        assert_eq!(
+            plan.modules[0].classification,
+            ChangedModuleClassification::ModuleRemoved
+        );
+    }
+
+    #[test]
+    fn removed_module_root_named_like_a_module_keeps_that_name() {
+        assert_eq!(
+            fallback_module_name("vendor/mollie/hyva/src/Mollie_HyvaCompatibility"),
+            "Mollie_HyvaCompatibility"
+        );
+        assert_eq!(fallback_module_name("app/code/Acme/Foo"), "Acme_Foo");
+        assert_eq!(fallback_module_name("vendor/acme/pkg/src"), "acme/pkg");
+    }
+
+    #[test]
+    fn global_change_blocks_metadata_only_candidate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_module_xml(temp.path(), "app/code/Acme/Foo", "Acme_Foo", false);
+        let previous = manifest(
+            "old",
+            vec![entry("composer.lock", ManifestEntryKind::ComposerLock)],
+        );
+        let mut entries = new_module_entries("app/code/Acme/Foo");
+        let mut lock = entry("composer.lock", ManifestEntryKind::ComposerLock);
+        lock.blake3 = "changed".to_string();
+        entries.push(lock);
+        let current = manifest("new", entries);
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(temp.path(), &current, Some(&state));
+
+        assert_eq!(
+            plan.modules[0].classification,
+            ChangedModuleClassification::MetadataOnlyNewModule
+        );
+        assert_eq!(plan.global_changes.len(), 1);
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+    }
+
+    #[test]
+    fn existing_module_changes_are_classified_by_input_kind() {
+        let base = vec![
+            entry(
+                "app/code/Acme/Foo/registration.php",
+                ManifestEntryKind::ModuleRegistration,
+            ),
+            entry(
+                "app/code/Acme/Foo/etc/module.xml",
+                ManifestEntryKind::ModuleDeclaration,
+            ),
+            entry(
+                "app/code/Acme/Foo/etc/db_schema.xml",
+                ManifestEntryKind::DeclarativeSchema,
+            ),
+        ];
+        let cases = [
+            (
+                "app/code/Acme/Foo/etc/db_schema.xml",
+                ChangedModuleClassification::DeclarativeSchemaChanged,
+            ),
+            (
+                "app/code/Acme/Foo/etc/module.xml",
+                ChangedModuleClassification::ModuleDeclarationChanged,
+            ),
+            (
+                "app/code/Acme/Foo/registration.php",
+                ChangedModuleClassification::RegistrationChanged,
+            ),
+        ];
+
+        for (changed_path, expected) in cases {
+            let current_entries = base
+                .iter()
+                .cloned()
+                .map(|mut entry| {
+                    if entry.path == changed_path {
+                        entry.blake3 = "changed".to_string();
+                    }
+                    entry
+                })
+                .collect();
+            let state = State::new(manifest("old", base.clone()), None);
+
+            let plan = build_changed_plan(
+                Path::new("/nonexistent"),
+                &manifest("new", current_entries),
+                Some(&state),
+            );
+
+            assert_eq!(plan.modules.len(), 1, "{changed_path}");
+            assert_eq!(plan.modules[0].classification, expected, "{changed_path}");
+            assert_eq!(
+                plan.modules[0].recommendation,
+                ChangedModuleRecommendation::NativeFallback
+            );
+            assert!(!plan.modules[0].blockers.is_empty());
+        }
+    }
+
+    #[test]
+    fn registration_without_declaration_is_unknown() {
+        let previous = manifest("old", vec![]);
+        let current = manifest(
+            "new",
+            vec![entry(
+                "app/design/frontend/Acme/theme/registration.php",
+                ManifestEntryKind::ModuleRegistration,
+            )],
+        );
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(Path::new("/nonexistent"), &current, Some(&state));
+
+        assert_eq!(
+            plan.modules[0].classification,
+            ChangedModuleClassification::Unknown
+        );
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+    }
+
+    #[test]
+    fn summary_counts_candidates_blockers_and_globals() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        write_module_xml(temp.path(), "app/code/Acme/Foo", "Acme_Foo", false);
+        let previous = manifest("old", vec![]);
+        let mut entries = new_module_entries("app/code/Acme/Foo");
+        entries.push(entry(
+            "app/code/Acme/Bar/Setup/Patch/Data/AddThing.php",
+            ManifestEntryKind::SetupPhp,
+        ));
+        let current = manifest("new", entries);
+        let state = State::new(previous, None);
+
+        let plan = build_changed_plan(temp.path(), &current, Some(&state));
+
+        assert_eq!(plan.schema_version, 2);
+        assert_eq!(plan.summary.modules, 2);
+        assert_eq!(plan.summary.global_changes, 0);
+        assert_eq!(plan.summary.candidate_metadata_only_modules, 1);
+        assert_eq!(plan.summary.native_fallback_modules, 1);
+        assert_eq!(
+            plan.summary
+                .classification_counts
+                .get("metadata_only_new_module"),
+            Some(&1)
+        );
+        assert_eq!(
+            plan.summary.classification_counts.get("setup_changed"),
+            Some(&1)
+        );
+        assert_eq!(
+            plan.summary.recommendation_counts.get("native_fallback"),
+            Some(&1)
+        );
+        assert_eq!(
+            plan.recommendation,
+            ChangedPlanRecommendation::NativeFallback
+        );
+    }
+
+    fn new_module_entries(module_root: &str) -> Vec<ManifestEntry> {
+        vec![
+            entry(
+                &format!("{module_root}/registration.php"),
+                ManifestEntryKind::ModuleRegistration,
+            ),
+            entry(
+                &format!("{module_root}/etc/module.xml"),
+                ManifestEntryKind::ModuleDeclaration,
+            ),
+        ]
+    }
+
+    fn write_module_xml(root: &Path, module_root: &str, name: &str, setup_version: bool) {
+        let dir = root.join(module_root).join("etc");
+        std::fs::create_dir_all(&dir).expect("module dir");
+        let version = if setup_version {
+            " setup_version=\"1.0.0\""
+        } else {
+            ""
+        };
+        std::fs::write(
+            dir.join("module.xml"),
+            format!("<config><module name=\"{name}\"{version}/></config>"),
+        )
+        .expect("module xml");
     }
 
     fn manifest(hash: &str, entries: Vec<ManifestEntry>) -> Manifest {

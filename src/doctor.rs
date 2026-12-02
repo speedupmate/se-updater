@@ -101,8 +101,16 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
         }
     };
 
-    let lock = match SetupLock::acquire(root) {
-        Ok(lock) => DoctorCheck::ok(format!("acquired {}", normalize_path(lock.path()))),
+    let lock = match SetupLock::try_acquire(root) {
+        Ok(Some(lock)) => DoctorCheck::ok(format!("acquired {}", normalize_path(lock.path()))),
+        Ok(None) => {
+            let detail = format!(
+                "busy: another se-updater run holds {}",
+                normalize_path(&crate::lock::lock_path(root))
+            );
+            issues.push(format!("lock: {detail}"));
+            DoctorCheck::failed(detail)
+        }
         Err(error) => {
             let detail = error.to_string();
             issues.push(format!("lock: {detail}"));

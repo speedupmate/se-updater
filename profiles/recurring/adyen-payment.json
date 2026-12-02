@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "name": "adyen-payment-10.10.1",
+  "name": "adyen-payment-11.1.0",
   "package": {
     "name": "adyen/module-payment",
-    "version": "10.10.1"
+    "version": "11.1.0"
   },
   "handlers": [
     {
@@ -12,6 +12,9 @@
       "class_name": "Adyen\\Payment\\Setup\\RecurringData",
       "mode": "config_fanout_equals",
       "fallback_mode": "bridge_execute",
+      "source_sha256": [
+        "e4168bb3c8caf6b1bced3c8b781b5acc9caf026c0a93600d0aa820ae4549b1e2"
+      ],
       "config_fanout_equals": {
         "source_path": "payment/adyen_abstract/payment_methods_active",
         "target_template": "payment/{method}/active",

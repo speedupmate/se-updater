@@ -178,6 +178,10 @@ Behavior:
 
 `packages/magento2-spmt-se-updater` (`Spmt_SeUpdater`) keeps the normal command: once installed, `bin/magento setup:upgrade [--keep-generated]` runs this binary, `--standard` runs Magento's own command, and options only Magento implements bypass se-updater. se-updater's native fallback sets `SE_UPDATER_NATIVE=1` on its `bin/magento setup:upgrade` child so the companion steps aside instead of looping. Build the binary with this guard before installing the companion.
 
+### Colours
+
+Magento colours `setup:upgrade` output (section headers cyan, module lines blue, `[SUCCESS]` green) when it writes to a terminal. se-updater does the same: `--color auto` (default) colours when stdout is a terminal and `NO_COLOR` is unset; `--color always|never` overrides it (the companion passes it from Symfony's own decision). Native runs are recorded in colour, and skips replay the recording byte for byte. Snapshots recorded before colour support replay plain until the next native run.
+
 ## Monitor Mode
 
 Use monitor mode when validating a rollout without enforcing skips:
@@ -323,10 +327,11 @@ Run reports (`var/se-updater/last-decision.json`, `history.jsonl`) use report sc
 ## Current Verification
 
 ```text
-cargo test: 105 passed
+cargo test: 114 passed
 cargo clippy --all-targets: no warnings
 cargo fmt -- --check: passed
-synthesized selective output: byte-identical to recorded native setup:upgrade output (unit test)
+synthesized selective output: byte-identical to recorded native setup:upgrade output, plain and coloured (unit tests)
+live skip (2026-12-02): 0.27s, byte-identical to the coloured native output it replaces (native: 46s)
 native failure: state.json unchanged (unit test with a failing bin/magento)
 profiles (live app, 2026-12-02): 25 handlers certified, exit 0
 ```

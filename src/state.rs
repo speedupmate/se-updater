@@ -1,3 +1,4 @@
+use crate::composer_lock::ComposerLockSnapshot;
 use crate::db::DbState;
 use crate::error::{IoContext, Result};
 use crate::manifest::Manifest;
@@ -6,6 +7,7 @@ use crate::recurring::RecurringPlan;
 use crate::recurring_runtime::RecurringRuntimeState;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -29,6 +31,12 @@ pub struct State {
     pub last_success_recurring_plan: Option<RecurringPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_success_recurring_runtime_state: Option<RecurringRuntimeState>,
+    /// Package-level lock baseline for explaining composer.lock changes (phase 009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_composer_lock: Option<ComposerLockSnapshot>,
+    /// Per-file recurring config inputs at the last success, for attributing changes to packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_config_inputs: Option<BTreeMap<String, String>>,
 }
 
 impl State {
@@ -44,6 +52,8 @@ impl State {
             last_success_native_outputs: Vec::new(),
             last_success_recurring_plan: None,
             last_success_recurring_runtime_state: None,
+            last_success_composer_lock: None,
+            last_success_config_inputs: None,
         }
     }
 
@@ -75,6 +85,8 @@ impl State {
             last_success_native_outputs: outputs,
             last_success_recurring_plan: None,
             last_success_recurring_runtime_state: None,
+            last_success_composer_lock: None,
+            last_success_config_inputs: None,
         }
     }
 
@@ -99,6 +111,8 @@ impl State {
             last_success_native_outputs: outputs,
             last_success_recurring_plan: Some(recurring_plan),
             last_success_recurring_runtime_state: Some(recurring_runtime_state),
+            last_success_composer_lock: None,
+            last_success_config_inputs: None,
         }
     }
 
@@ -115,6 +129,17 @@ impl State {
         state.last_success_recurring_plan = Some(recurring_plan);
         state.last_success_recurring_runtime_state = Some(recurring_runtime_state);
         state
+    }
+
+    /// Records the package and config-input baselines a later run needs to explain changes.
+    pub fn with_baselines(
+        mut self,
+        composer_lock: Option<ComposerLockSnapshot>,
+        config_inputs: Option<BTreeMap<String, String>>,
+    ) -> Self {
+        self.last_success_composer_lock = composer_lock;
+        self.last_success_config_inputs = config_inputs;
+        self
     }
 
     pub fn native_output_for(&self, keep_generated: bool) -> Option<&NativeOutput> {

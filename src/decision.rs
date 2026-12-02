@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(decision.action, DecisionAction::NativeFallback);
         assert_eq!(decision.reason, DecisionReason::StateInvalid);
         assert_eq!(decision.state_manifest_hash, None);
-        assert_eq!(decision.file_manifest_match, false);
+        assert!(!decision.file_manifest_match);
         assert_eq!(decision.db_hash.as_deref(), Some("db-a"));
     }
 
@@ -433,7 +433,7 @@ mod tests {
 
         assert_eq!(gated.action, DecisionAction::NativeFallback);
         assert_eq!(gated.reason, DecisionReason::RecurringSetupPresent);
-        assert_eq!(gated.file_manifest_match, true);
+        assert!(gated.file_manifest_match);
         assert_eq!(gated.db_state_match, Some(true));
     }
 
@@ -481,7 +481,7 @@ mod tests {
 
         assert_eq!(decision.action, DecisionAction::NativeFallback);
         assert_eq!(decision.reason, DecisionReason::UnsupportedNativeArgs);
-        assert_eq!(decision.file_manifest_match, true);
+        assert!(decision.file_manifest_match);
         assert_eq!(decision.db_state_match, Some(true));
     }
 

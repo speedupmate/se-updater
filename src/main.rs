@@ -503,7 +503,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             if report
                 .recurring_plan
                 .as_ref()
-                .is_some_and(|plan| has_handlers_to_execute(plan))
+                .is_some_and(has_handlers_to_execute)
             {
                 println!("se-updater: dry-run would execute recurring bridge handlers and skip native setup:upgrade");
             } else {

@@ -9,37 +9,42 @@ It does not reimplement Magento setup patches. It decides whether setup work is 
 Measured on this application:
 
 ```text
-native setup:upgrade default: 56.32s real
-bridge-backed se-updater default skip: 33.09s real
-bridge-backed se-updater --keep-generated skip: 24.24s real
-recurring setup handlers detected: 23; predicate-skipped: 18; bridge-executed: 5
-manifest_ms: about 80-90ms
-db_probe_ms: about 22-23ms
+native setup:upgrade (default): about 50-56s real
+no-op decision path (manifest + DB probe): about 0.12s real
+metadata-only new module, selective path: 2.43s real (native: about 50s)
+recurring handlers (live, 2026-12-02): 21 predicate skips + 1 direct SQL certified;
+  Adyen_Payment and 2 new Hyva_Theme handlers uncertified -> native fallback
 ```
 
-The output replay mechanism was verified before the recurring-safety gate: `--keep-generated` skip stdout can match seeded native stdout byte-for-byte, and default mode can match native output from `Updating modules:` onward with live cleanup messages. Those measurements are parity evidence, not a compliant skip path for this application while recurring setup handlers exist. Magento runs recurring setup handlers on every setup upgrade.
+Selective and skip runs replay native-compatible output. Synthesis is checked byte-for-byte against a recorded native `setup:upgrade` output in the test suite.
 
 ## Safety Model
 
-`se-updater` skips only when both checks pass:
+`se-updater` skips native Magento only when all of these hold:
 
-1. Filesystem setup-input manifest matches the last successful native run.
-2. DB setup state matches the last successful native run.
+1. The filesystem setup-input manifest matches the last successful run.
+2. DB setup state (`setup_module`, `patch_list`) matches the last successful run.
+3. Every enabled recurring setup handler is certified by a profile and either proven clean by a read-only predicate or executable through the constrained bridge.
 
-If either check fails, it runs native Magento or reports that native Magento would run.
+If any check fails or cannot be evaluated, it runs native Magento.
 
-Recurring setup handlers are handled by a separate Magento-aware recurring plan. If every enabled recurring handler is certified clean by a read-only predicate, a no-op skip may proceed while replaying native-compatible output. If any handler is dirty, unknown, or cannot be classified, `se-updater` reports `RecurringSetupPresent` and falls back to native Magento.
+On a skip it still performs native side effects for the chosen generated-file mode: it flushes config cache, cleans cache types (a Redis fast path is used only when both the default and page cache frontends are explicit Redis frontends), and without `--keep-generated` cleans `generated/` and static output. Native fallback output is streamed live and cached per mode for replay. Cached output is dropped for the other mode whenever the manifest changes.
 
-On a proven skip, `se-updater upgrade` still preserves native command side effects for the selected generated-file mode:
+### Recurring Handlers
 
-- It flushes config cache and cleans available Magento cache types.
-- Without `--keep-generated`, it cleans `generated/code`, `generated/metadata`, `pub/static`, and `var/view_preprocessed/pub/static`.
-- It streams successful native fallback output live while capturing it, then caches replay snapshots separately for default and `--keep-generated` modes.
-- It replaces the cleanup section with current cleanup messages for default mode.
+Magento runs every enabled module's `Setup/Recurring.php` and `Setup/RecurringData.php` on each `setup:upgrade`. Each handler must be covered by a recurring profile (`profiles/builtin/recurring/` for Magento, `profiles/recurring/` for third-party, `.se-updater/recurring-profiles/` in the app root for local additions). A profile:
 
-Native Magento remains the only executor for real setup changes. When native fallback runs, `se-updater` streams stdout/stderr live to the terminal while also capturing the same bytes for trusted output snapshots after success. Default `upgrade` stdout must remain native-compatible; recurring predicate-skip details are written to reports/history and shown only by diagnostic commands such as `--explain` or `recurring-plan`.
+- binds the handler to code: `source_sha256` digests of the handler file and/or an exact Composer package version pin (development versions also need digests);
+- names a predicate mode; module-specific modes may only be used for their Magento module;
+- is enforced by the planner: if the handler file digest is not certified, the handler is `unknown` and the run falls back to native.
 
-Recurring side-effect handlers that still run on every no-op upgrade are executed by a constrained PHP bridge only when all handlers are known and allowlisted. Current allowlisted bridge handlers are `Magento_Theme`, `Magento_Indexer`, `Magento_MessageQueue`, `Magento_ConfigurableSampleData`, and `Adyen_Payment`. Unknown recurring handlers still force full native fallback.
+A recurring plan is cached and reused only while its key is unchanged: DB runtime fingerprint (including mview changelog backlog), profile payload, module config XML read by predicates (`indexer.xml`, `mview.xml`, queue and integration config, `di.xml`), and planner code.
+
+Handlers that must run (for example `Magento_Indexer` when triggers are out of date) are executed by a PHP bridge restricted to an allowlist (`Magento_Theme`, `Magento_Indexer`, `Magento_ConfigurableSampleData`, `Magento_MessageQueue`) or profiles with `bridge_execute`. All handlers are validated and instantiated before any of them runs. `Magento_MessageQueue`'s poison pill is written by direct SQL only while Magento's own implementation is the active DI preference.
+
+### Changed Runs
+
+When the manifest changed, `changed-plan` classifies each changed module root. If every change is a new module with only `registration.php` and `etc/module.xml` (no `setup_version`, setup PHP or schema files), there are no global changes, and DB state matches, `upgrade` enables the modules through Magento's `Module\Status` / `DeploymentConfig\Writer` instead of running native Magento. Everything else, including any `composer.lock` change, module removals and modules moving between roots, runs native. Disable the selective path with `--allow-selective false`.
 
 ## What Is Tracked
 
@@ -66,6 +71,15 @@ etc/module.xml
 etc/db_schema.xml
 etc/db_schema_whitelist.json
 Setup/**/*.php
+```
+
+Recurring plan cache inputs (not setup inputs; a change triggers a replan, not native) for each registered module root:
+
+```text
+etc/indexer.xml, etc/mview.xml
+etc/queue.xml, etc/queue_topology.xml, etc/queue_consumer.xml, etc/queue_publisher.xml, etc/communication.xml
+etc/integration.xml, etc/integration/api.xml, etc/integration/config.xml
+etc/di.xml, plus app/etc/di.xml
 ```
 
 DB setup-state tracking reads:
@@ -155,7 +169,7 @@ Development build equivalent uses `target/debug/se-updater` with the same argume
 Behavior:
 
 - If setup inputs, DB state, and recurring setup constraints allow it, native Magento's heavy upgrade execution is skipped.
-- If setup inputs or DB state changed, native `bin/magento setup:upgrade` runs.
+- If setup inputs or DB state changed, native `bin/magento setup:upgrade` runs, except for metadata-only new modules (see Changed Runs).
 - If cached native output for the requested generated-file mode is missing, native Magento runs once with live streamed output to refresh output-compatible state.
 - If the tool cannot prove safety, native Magento runs.
 
@@ -202,6 +216,38 @@ Inspect enabled recurring handlers and predicate classifications:
 ```bash
 target/release/se-updater --root /var/www/application recurring-plan
 target/release/se-updater --root /var/www/application recurring-plan --json
+target/release/se-updater --root /var/www/application recurring-plan --runtime
+```
+
+`--runtime` prints the recurring plan cache key (read-only).
+
+Check recurring profile certification against installed code (exit code 2 if any applicable handler is not certified):
+
+```bash
+target/release/se-updater --root /var/www/application profiles
+target/release/se-updater --root /var/www/application profiles --json
+```
+
+After a Magento or extension upgrade, uncertified handlers are listed with their file path and current SHA-256. Review the new handler code (and, for third-party profiles, the helpers it calls) before adding the digest or updating the package pin.
+
+Explain a changed manifest by module, with the selective/native recommendation:
+
+```bash
+target/release/se-updater --root /var/www/application changed-plan
+target/release/se-updater --root /var/www/application changed-plan --json
+```
+
+Summarise recent runs for rollout (skips, selective executions, native fallbacks, monitor samples):
+
+```bash
+target/release/se-updater --root /var/www/application rollout
+```
+
+Low-level inspection:
+
+```bash
+target/release/se-updater --root /var/www/application manifest --compact
+target/release/se-updater --root /var/www/application db-state
 ```
 
 Show recent decisions:
@@ -242,29 +288,42 @@ var/se-updater/locks/setup-upgrade.lock
 
 Safe failure behavior is intentional:
 
-- Missing trusted state: native fallback.
-- Manifest changed: native fallback.
+- Missing or unreadable trusted state: native fallback.
+- Manifest changed: native fallback, unless every change is a metadata-only new module (selective path, see Changed Runs).
 - Required input missing: native fallback.
-- DB probe failed: native fallback.
-- DB setup state changed: native fallback.
-- Recurring setup handlers dirty, unknown, or not certified clean: native fallback.
+- DB probe failed or DB setup state changed: native fallback.
+- Recurring handler unknown, uncertified, dirty and not bridge-executable: native fallback.
+- Recurring profile invalid: native fallback.
+- Recurring bridge or selective executor failed: native fallback (state is not updated by the failed attempt).
+- Cached native output missing for the requested mode: native fallback to refresh it.
 - Unsupported extra native args: native fallback.
+- Native Magento failed: the error is reported and `state.json` is left unchanged.
 
-The tool should only skip when it can prove both filesystem and DB setup state match.
+## Command Reference
+
+| Command | Purpose |
+|---|---|
+| `upgrade` | Decide and run: skip, selective, or native (`--keep-generated`, `--monitor`, `--dry-run`, `--explain`, `--force-native`, `--allow-selective true/false`) |
+| `prime` | Force native Magento and record trusted state |
+| `status` / `explain` | Current decision, with or without change details |
+| `changed-plan` | Classify a changed manifest by module |
+| `recurring-plan` | Recurring handler classification; `--runtime` prints the cache key |
+| `profiles` | Validate recurring profiles and check certification |
+| `doctor` | Runtime, state and lock health (reports a busy lock) |
+| `history` / `rollout` | Recent run reports and rollout summary |
+| `manifest` / `db-state` | Raw setup-input manifest and DB setup state |
+
+Run reports (`var/se-updater/last-decision.json`, `history.jsonl`) use report schema 4.
 
 ## Current Verification
 
-Current completed verification:
-
 ```text
+cargo test: 105 passed
+cargo clippy --all-targets: no warnings
 cargo fmt -- --check: passed
-cargo test: 31 passed
-cargo build: passed
-native fallback output: streamed live while captured for state cache
-status: Skip / ManifestMatch with recurring_bridge_executable=true on this application
-recurring setup handlers detected: 23; certified predicate-skips: 18; recurring bridge handlers: 5
---keep-generated output replay: byte-for-byte verified before recurring gate
-default output replay: byte-for-byte verified from `Updating modules:` onward before recurring gate
+synthesized selective output: byte-identical to recorded native setup:upgrade output (unit test)
+native failure: state.json unchanged (unit test with a failing bin/magento)
+profiles (live app, 2026-12-02): 22 certified; Adyen pinned to 10.10.1 while 11.1.0 is installed (uncertified, native)
 ```
 
 Change-detection matrix covers:
@@ -282,3 +341,5 @@ Composer autoload registration additions
 setup_module DB changes
 patch_list DB changes
 ```
+
+Recurring plan cache key covers the module config XML listed under What Is Tracked, mview changelog maxima and planner code.

@@ -477,7 +477,11 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     let recurring_gate = if config.force_native || native_upgrade.has_extra_args() {
         RecurringGateResult::skipped(decision)
     } else {
-        let plan_cache_state = if explained_skip { None } else { state.as_ref() };
+        let force_replan = explained_skip
+            && changed_plan
+                .as_ref()
+                .is_some_and(explained_change_touches_code);
+        let plan_cache_state = if force_replan { None } else { state.as_ref() };
         apply_recurring_gate(&root, &manifest, decision, plan_cache_state)
     };
     decision = if config.monitor {
@@ -797,6 +801,17 @@ fn would_attempt_selective(
     }
 
     db_state_matches_baseline(state, db_state)
+}
+
+/// An explained lock change with an updated module package changed vendor code that recurring
+/// handlers might reach, so the cached recurring plan must not be reused. Metadata-only and
+/// metapackage changes, and new libraries nothing references, keep the cache valid.
+fn explained_change_touches_code(plan: &ChangedPlan) -> bool {
+    plan.composer_lock.as_ref().is_some_and(|lock| {
+        lock.packages
+            .iter()
+            .any(|package| package.verdict != changed_plan::PackageVerdict::Neutral)
+    })
 }
 
 fn would_attempt_explained_skip(
@@ -1748,6 +1763,33 @@ mod tests {
         assert!(
             !attempt(&fixture.config(), Some(&fixture.db), &fixture.plan),
             "selective candidate is not an explained skip"
+        );
+
+        let mut lock_plan = plan.clone();
+        lock_plan.composer_lock = Some(changed_plan::ComposerLockExplanation {
+            explained: true,
+            packages: Vec::new(),
+            blockers: Vec::new(),
+        });
+        assert!(
+            !explained_change_touches_code(&lock_plan),
+            "metadata-only keeps the plan cache"
+        );
+        lock_plan
+            .composer_lock
+            .as_mut()
+            .expect("lock")
+            .packages
+            .push(changed_plan::ExplainedPackageChange {
+                package: "acme/module".to_string(),
+                change: "updated".to_string(),
+                package_type: "magento2-module".to_string(),
+                verdict: changed_plan::PackageVerdict::NoSetupChange,
+                reason: "test".to_string(),
+            });
+        assert!(
+            explained_change_touches_code(&lock_plan),
+            "updated module forces a replan"
         );
 
         let skip = decision::explained_change_skip(fixture.decision.clone());

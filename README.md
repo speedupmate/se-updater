@@ -174,6 +174,10 @@ Behavior:
 - If cached native output for the requested generated-file mode is missing, native Magento runs once with live streamed output to refresh output-compatible state.
 - If the tool cannot prove safety, native Magento runs.
 
+### Through `bin/magento` (companion module)
+
+`packages/magento2-spmt-se-updater` (`Spmt_SeUpdater`) keeps the normal command: once installed, `bin/magento setup:upgrade [--keep-generated]` runs this binary, `--standard` runs Magento's own command, and options only Magento implements bypass se-updater. se-updater's native fallback sets `SE_UPDATER_NATIVE=1` on its `bin/magento setup:upgrade` child so the companion steps aside instead of looping. Build the binary with this guard before installing the companion.
+
 ## Monitor Mode
 
 Use monitor mode when validating a rollout without enforcing skips:

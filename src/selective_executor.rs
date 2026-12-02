@@ -186,32 +186,32 @@ pub fn synthesize_native_output(
     module_order: &[String],
     recurring_plan: &RecurringPlan,
 ) -> Result<NativeOutput> {
-    let (prefix, tail) = split_cached_native_output(&cached.stdout)?;
+    let template = parse_output_template(&cached.stdout)?;
     let schema_recurring = recurring_modules(recurring_plan, RecurringKind::Schema);
     let data_recurring = recurring_modules(recurring_plan, RecurringKind::Data);
 
     let mut stdout = String::new();
-    stdout.push_str(prefix);
+    stdout.push_str(template.prefix);
     stdout.push_str("Updating modules:\n");
-    stdout.push_str("Schema creation/updates:\n");
-    push_module_lines(&mut stdout, module_order, None, "");
-    stdout.push_str("Schema post-updates:\n");
-    push_module_lines(
-        &mut stdout,
-        module_order,
-        Some(&schema_recurring),
-        "Running schema recurring...",
-    );
-    stdout.push_str("Data install/update:\n");
-    push_module_lines(&mut stdout, module_order, None, "");
-    stdout.push_str("Data post-updates:\n");
-    push_module_lines(
-        &mut stdout,
-        module_order,
-        Some(&data_recurring),
-        "Running data recurring...",
-    );
-    stdout.push_str(tail);
+    for (index, section) in OUTPUT_SECTIONS.iter().enumerate() {
+        stdout.push_str(section.header);
+        stdout.push('\n');
+        let recurring = match section.recurring_line {
+            Some("Running schema recurring...") => Some(&schema_recurring),
+            Some(_) => Some(&data_recurring),
+            None => None,
+        };
+        push_module_lines(
+            &mut stdout,
+            module_order,
+            recurring,
+            section.recurring_line.unwrap_or(""),
+        );
+        // Lines native prints after a section's module list (for example the cache clean between
+        // schema and data setup) are kept from the cached native output.
+        stdout.push_str(template.trailers[index]);
+    }
+    stdout.push_str(template.tail);
 
     Ok(NativeOutput {
         keep_generated: cached.keep_generated,
@@ -220,24 +220,111 @@ pub fn synthesize_native_output(
     })
 }
 
-fn split_cached_native_output(stdout: &str) -> Result<(&str, &str)> {
+struct OutputSection {
+    header: &'static str,
+    recurring_line: Option<&'static str>,
+}
+
+const OUTPUT_SECTIONS: [OutputSection; 4] = [
+    OutputSection {
+        header: "Schema creation/updates:",
+        recurring_line: None,
+    },
+    OutputSection {
+        header: "Schema post-updates:",
+        recurring_line: Some("Running schema recurring..."),
+    },
+    OutputSection {
+        header: "Data install/update:",
+        recurring_line: None,
+    },
+    OutputSection {
+        header: "Data post-updates:",
+        recurring_line: Some("Running data recurring..."),
+    },
+];
+
+struct OutputTemplate<'a> {
+    prefix: &'a str,
+    trailers: [&'a str; 4],
+    tail: &'a str,
+}
+
+/// Splits cached native output into the text before the module sections, the lines each section
+/// prints after its module list, and the tail. Any other line inside a module list means native
+/// printed something this synthesis cannot reproduce, so the template is rejected (native runs).
+fn parse_output_template(stdout: &str) -> Result<OutputTemplate<'_>> {
+    let template_error = |message: String| Error::SelectiveOutputTemplate(message);
     let update_marker = "Updating modules:\n";
     let tail_marker = "Nothing to import.\n";
     let update_start = stdout.find(update_marker).ok_or_else(|| {
-        Error::SelectiveOutputTemplate(
-            "cached native output is missing Updating modules section".to_string(),
-        )
+        template_error("cached native output is missing Updating modules section".to_string())
     })?;
-    let tail_start = stdout[update_start..]
+    let body_start = update_start + update_marker.len();
+    let tail_start = stdout[body_start..]
         .find(tail_marker)
-        .map(|index| update_start + index)
+        .map(|index| body_start + index)
         .ok_or_else(|| {
-            Error::SelectiveOutputTemplate(
-                "cached native output is missing data-post tail marker".to_string(),
-            )
+            template_error("cached native output is missing data-post tail marker".to_string())
         })?;
+    let body = &stdout[body_start..tail_start];
 
-    Ok((&stdout[..update_start], &stdout[tail_start..]))
+    let mut header_offsets = Vec::with_capacity(OUTPUT_SECTIONS.len());
+    let mut search_from = 0;
+    for section in &OUTPUT_SECTIONS {
+        let header = format!("{}\n", section.header);
+        let offset = body[search_from..]
+            .find(&header)
+            .map(|index| search_from + index)
+            .ok_or_else(|| {
+                template_error(format!(
+                    "cached native output is missing section {}",
+                    section.header
+                ))
+            })?;
+        if header_offsets.is_empty() && offset != 0 {
+            return Err(template_error(
+                "unexpected output before Schema creation/updates".to_string(),
+            ));
+        }
+        header_offsets.push((offset, offset + header.len()));
+        search_from = offset + header.len();
+    }
+
+    let mut trailers = [""; 4];
+    for (index, section) in OUTPUT_SECTIONS.iter().enumerate() {
+        let content_start = header_offsets[index].1;
+        let content_end = header_offsets
+            .get(index + 1)
+            .map(|(start, _)| *start)
+            .unwrap_or(body.len());
+        let content = &body[content_start..content_end];
+        let mut trailer_start = None;
+        let mut position = 0;
+        for line in content.split_inclusive('\n') {
+            let text = line.trim_end_matches('\n');
+            let is_module_line = text.starts_with("Module '") && text.ends_with("':");
+            let is_recurring_line = section.recurring_line == Some(text);
+            if is_module_line || is_recurring_line {
+                if trailer_start.is_some() {
+                    return Err(template_error(format!(
+                        "unexpected output inside {} module list",
+                        section.header
+                    )));
+                }
+            } else if trailer_start.is_none() {
+                trailer_start = Some(position);
+            }
+            position += line.len();
+        }
+        trailers[index] = trailer_start.map_or("", |start| &content[start..]);
+    }
+
+    Ok(OutputTemplate {
+        prefix: &stdout[..update_start],
+        trailers,
+        tail: &stdout[tail_start..],
+    })
 }
 
 fn push_module_lines(
@@ -297,7 +384,16 @@ mod tests {
     fn synthesize_output_rebuilds_module_sections_and_recurring_lines() {
         let cached = NativeOutput {
             keep_generated: true,
-            stdout: "[SUCCESS]: Cache cleared successfully\nUpdating modules:\nold sections\nNothing to import.\nTail\n".to_string(),
+            stdout: concat!(
+                "[SUCCESS]: Cache cleared successfully\n",
+                "Updating modules:\n",
+                "Schema creation/updates:\nModule 'Acme_Bar':\n",
+                "Schema post-updates:\nModule 'Acme_Bar':\nCache cleared\n",
+                "Data install/update:\nModule 'Acme_Bar':\n",
+                "Data post-updates:\nModule 'Acme_Bar':\nRunning data recurring...\n",
+                "Nothing to import.\nTail\n"
+            )
+            .to_string(),
             stderr: "".to_string(),
         };
         let module_order = vec!["Acme_Foo".to_string(), "Acme_Bar".to_string()];
@@ -309,12 +405,127 @@ mod tests {
         let output = synthesize_native_output(&cached, &module_order, &plan).expect("output");
 
         assert!(output.stdout.contains("Schema creation/updates:\nModule 'Acme_Foo':\nModule 'Acme_Bar':\nSchema post-updates:"));
+        assert!(output.stdout.contains(
+            "Module 'Acme_Foo':\nRunning schema recurring...\nModule 'Acme_Bar':\nCache cleared\nData install/update:"
+        ));
         assert!(output
             .stdout
-            .contains("Module 'Acme_Foo':\nRunning schema recurring...\nModule 'Acme_Bar':"));
-        assert!(output
-            .stdout
-            .contains("Module 'Acme_Bar':\nRunning data recurring...\nNothing to import."));
+            .contains("Module 'Acme_Bar':\nRunning data recurring...\nNothing to import.\nTail\n"));
+    }
+
+    #[test]
+    fn synthesis_rejects_unexpected_lines_inside_module_list() {
+        let cached = NativeOutput {
+            keep_generated: true,
+            stdout: concat!(
+                "Updating modules:\n",
+                "Schema creation/updates:\nModule 'Acme_Bar':\nsome module output\nModule 'Acme_Baz':\n",
+                "Schema post-updates:\n",
+                "Data install/update:\n",
+                "Data post-updates:\n",
+                "Nothing to import.\n"
+            )
+            .to_string(),
+            stderr: String::new(),
+        };
+        let error = synthesize_native_output(&cached, &[], &recurring_plan(Vec::new()))
+            .expect_err("interleaved output");
+        assert!(error.to_string().contains("unexpected output inside"));
+    }
+
+    /// Real native `setup:upgrade` stdout captured on 2026-05-20 after adding a test module.
+    const NATIVE_FIXTURE: &str =
+        include_str!("../tests/fixtures/native-setup-upgrade-with-test-module.stdout");
+    const FIXTURE_MODULE: &str = "Spmt_RustSetupUpgradeTest";
+
+    #[test]
+    fn synthesized_output_matches_real_native_output_byte_for_byte() {
+        let module_line = format!("Module '{FIXTURE_MODULE}':\n");
+        // The cached template is what native printed before the module existed.
+        let cached = NativeOutput {
+            keep_generated: true,
+            stdout: NATIVE_FIXTURE.replace(&module_line, ""),
+            stderr: String::new(),
+        };
+        let (module_order, schema_recurring, data_recurring) =
+            parse_native_sections(NATIVE_FIXTURE);
+        assert!(module_order.contains(&FIXTURE_MODULE.to_string()));
+        assert!(
+            module_order.len() > 400,
+            "fixture should hold the full module list"
+        );
+
+        let mut handlers = Vec::new();
+        handlers.extend(
+            schema_recurring
+                .iter()
+                .map(|m| handler(m, RecurringKind::Schema)),
+        );
+        handlers.extend(
+            data_recurring
+                .iter()
+                .map(|m| handler(m, RecurringKind::Data)),
+        );
+        let plan = recurring_plan(handlers);
+
+        let output = synthesize_native_output(&cached, &module_order, &plan).expect("output");
+
+        assert_eq!(output.stdout, NATIVE_FIXTURE);
+    }
+
+    #[test]
+    fn synthesis_rejects_template_without_section_markers() {
+        let cached = NativeOutput {
+            keep_generated: false,
+            stdout: "[SUCCESS]: Cache cleared successfully\n".to_string(),
+            stderr: String::new(),
+        };
+        let error = synthesize_native_output(&cached, &[], &recurring_plan(Vec::new()))
+            .expect_err("missing markers");
+        assert!(matches!(error, Error::SelectiveOutputTemplate(_)));
+    }
+
+    /// Returns module order (from the first section) and the modules followed by a recurring
+    /// line in the schema and data post-update sections.
+    fn parse_native_sections(stdout: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut section = "";
+        let mut order = Vec::new();
+        let mut schema = Vec::new();
+        let mut data = Vec::new();
+        let mut last_module = String::new();
+        for line in stdout.lines() {
+            match line {
+                "Schema creation/updates:"
+                | "Schema post-updates:"
+                | "Data install/update:"
+                | "Data post-updates:" => {
+                    section = match line {
+                        "Schema creation/updates:" => "schema",
+                        "Schema post-updates:" => "schema_post",
+                        "Data install/update:" => "data",
+                        _ => "data_post",
+                    };
+                    continue;
+                }
+                "Running schema recurring..." if section == "schema_post" => {
+                    schema.push(last_module.clone())
+                }
+                "Running data recurring..." if section == "data_post" => {
+                    data.push(last_module.clone())
+                }
+                _ => {}
+            }
+            if let Some(module) = line
+                .strip_prefix("Module '")
+                .and_then(|rest| rest.strip_suffix("':"))
+            {
+                last_module = module.to_string();
+                if section == "schema" {
+                    order.push(last_module.clone());
+                }
+            }
+        }
+        (order, schema, data)
     }
 
     fn changed_plan(recommendation: ChangedPlanRecommendation) -> ChangedPlan {

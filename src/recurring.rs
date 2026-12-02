@@ -1084,6 +1084,49 @@ function se_updater_services_id_cloud_config_predicate(?object $objectManager): 
 }
 
 /**
+ * Mirrors Hyva\\Theme\\Setup\\RecurringData: for each Hyvä default theme package installed at
+ * >= 1.3.21 the handler sets theme.parent_id to NULL. Clean when no such row has a parent.
+ */
+function se_updater_hyva_default_theme_parent_predicate(PDO $pdo, string $prefix): array {
+    $predicate = 'hyva_default_theme_parent_null';
+    if (!class_exists(\Composer\InstalledVersions::class)) {
+        return ['action' => 'unknown', 'predicate' => $predicate, 'reason' => 'Composer InstalledVersions is unavailable'];
+    }
+    if (!se_updater_table_exists($pdo, $prefix, 'theme')) {
+        return ['action' => 'unknown', 'predicate' => $predicate, 'reason' => 'theme table is missing'];
+    }
+    $themes = [
+        'Hyva/default' => 'hyva-themes/magento2-default-theme',
+        'Hyva/default-csp' => 'hyva-themes/magento2-default-theme-csp',
+    ];
+    $stmt = $pdo->prepare('SELECT parent_id FROM ' . se_updater_table($prefix, 'theme') . ' WHERE code = ?');
+    $checked = 0;
+    foreach ($themes as $themeCode => $packageName) {
+        $version = \Composer\InstalledVersions::isInstalled($packageName)
+            ? \Composer\InstalledVersions::getVersion($packageName)
+            : null;
+        if ($version === null || !version_compare('1.3.21', $version, '<=')) {
+            continue;
+        }
+        $checked++;
+        $stmt->execute([$themeCode]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row !== false && $row['parent_id'] !== null) {
+            return [
+                'action' => 'requires_native',
+                'predicate' => $predicate,
+                'reason' => $themeCode . ' parent_id is ' . $row['parent_id'] . ' and would be reset to NULL',
+            ];
+        }
+    }
+    return [
+        'action' => 'predicate_skip',
+        'predicate' => $predicate,
+        'reason' => $checked . ' Hyvä default theme(s) at >= 1.3.21 already have no parent',
+    ];
+}
+
+/**
  * The direct SQL poison-pill write mirrors Magento's own PoisonPill resource model. It is only
  * equivalent when that implementation is the active preference and nothing intercepts put().
  */
@@ -1218,6 +1261,14 @@ function se_updater_apply_profile_classification(
     }
     if ($mode === 'theme_registered_and_design_grid_current') {
         $classification = se_updater_theme_predicate($pdo, $prefix, $root);
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'hyva_default_theme_parent_null') {
+        $classification = se_updater_hyva_default_theme_parent_predicate($pdo, $prefix);
+        if ($classification['action'] !== 'predicate_skip') {
+            return se_updater_profile_dirty_classification($profileHandler, $classification['predicate'], $classification['reason']);
+        }
         $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
         return $classification;
     }
@@ -1467,6 +1518,7 @@ pub enum RecurringProfileMode {
     ServicesIdCloudConfigEmpty,
     ThemeRegisteredAndDesignGridCurrent,
     MessageQueuePoisonPillSql,
+    HyvaDefaultThemeParentNull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

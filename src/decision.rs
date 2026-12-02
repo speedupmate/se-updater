@@ -45,6 +45,8 @@ pub enum DecisionReason {
     MonitorMode,
     UnsupportedNativeArgs,
     RecurringSetupPresent,
+    /// The manifest changed only through a composer.lock change explained package by package.
+    ManifestChangeExplained,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -285,6 +287,14 @@ pub fn monitor_decision(mut decision: Decision) -> Decision {
     decision.reason = DecisionReason::MonitorMode;
     decision.would_action = Some(would_action);
     decision.would_reason = Some(would_reason);
+    decision
+}
+
+/// Turns a manifest change that the changed-run planner fully explained (no setup work) into a
+/// skip. The caller must still pass the recurring gate and must not reuse a cached plan.
+pub fn explained_change_skip(mut decision: Decision) -> Decision {
+    decision.action = DecisionAction::Skip;
+    decision.reason = DecisionReason::ManifestChangeExplained;
     decision
 }
 

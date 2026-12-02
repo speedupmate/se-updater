@@ -483,6 +483,55 @@ mod tests {
         assert_eq!(output.stdout, NATIVE_FIXTURE);
     }
 
+    /// Coloured native `setup:upgrade --keep-generated --ansi` stdout recorded on 2026-12-02.
+    const NATIVE_ANSI_FIXTURE: &str =
+        include_str!("../tests/fixtures/native-setup-upgrade-keep-generated.ansi.stdout");
+
+    #[test]
+    fn restyle_reproduces_real_coloured_native_output() {
+        let plain = crate::native::strip_ansi(NATIVE_ANSI_FIXTURE);
+        assert_eq!(
+            crate::native::restyle(&plain, NATIVE_ANSI_FIXTURE),
+            NATIVE_ANSI_FIXTURE
+        );
+    }
+
+    #[test]
+    fn synthesized_coloured_output_matches_real_native_output() {
+        let plain_native = crate::native::strip_ansi(NATIVE_ANSI_FIXTURE);
+        let (module_order, schema_recurring, data_recurring) = parse_native_sections(&plain_native);
+        // Pretend a module without recurring handlers was just added.
+        let added = module_order
+            .iter()
+            .find(|module| !schema_recurring.contains(module) && !data_recurring.contains(module))
+            .expect("a module without recurring handlers")
+            .clone();
+        let ansi_line = format!("\u{1b}[34mModule '{added}':\u{1b}[39m\n");
+        assert!(
+            NATIVE_ANSI_FIXTURE.contains(&ansi_line),
+            "fixture uses Magento's blue module lines"
+        );
+        let before = NATIVE_ANSI_FIXTURE.replace(&ansi_line, "");
+        let cached = NativeOutput::from_captured(true, before.as_bytes(), b"");
+
+        let mut handlers = Vec::new();
+        handlers.extend(
+            schema_recurring
+                .iter()
+                .map(|m| handler(m, RecurringKind::Schema)),
+        );
+        handlers.extend(
+            data_recurring
+                .iter()
+                .map(|m| handler(m, RecurringKind::Data)),
+        );
+        let output = synthesize_native_output(&cached, &module_order, &recurring_plan(handlers))
+            .expect("output");
+
+        assert_eq!(output.stdout, plain_native);
+        assert_eq!(output.stdout_ansi.as_deref(), Some(NATIVE_ANSI_FIXTURE));
+    }
+
     #[test]
     fn synthesis_rejects_template_without_section_markers() {
         let cached = NativeOutput {

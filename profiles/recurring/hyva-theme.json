@@ -8,6 +8,17 @@
   "handlers": [
     {
       "module": "Hyva_Theme",
+      "kind": "schema",
+      "class_name": "Hyva\\Theme\\Setup\\Recurring",
+      "mode": "hyva_modules_config_file_current",
+      "fallback_mode": "bridge_execute",
+      "source_sha256": [
+        "723c6e87dca22f85282612c3bd622adae2e2f116790437398ef0d31fb919f55d"
+      ],
+      "reason": "regenerates app/etc/hyva-themes.json from HyvaModulesConfig::getJson()"
+    },
+    {
+      "module": "Hyva_Theme",
       "kind": "data",
       "class_name": "Hyva\\Theme\\Setup\\RecurringData",
       "mode": "hyva_default_theme_parent_null",

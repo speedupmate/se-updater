@@ -1127,6 +1127,34 @@ function se_updater_hyva_default_theme_parent_predicate(PDO $pdo, string $prefix
 }
 
 /**
+ * Mirrors Hyva\\Theme\\Setup\\Recurring, which writes HyvaModulesConfig::getJson() to
+ * app/etc/hyva-themes.json. getJson() is read-only, so the check computes the same content and
+ * compares it with the file byte for byte.
+ */
+function se_updater_hyva_modules_config_predicate(?object $objectManager): array {
+    $predicate = 'hyva_modules_config_file_current';
+    if ($objectManager === null) {
+        return ['action' => 'unknown', 'predicate' => $predicate, 'reason' => 'Magento object manager unavailable for Hyvä config generation'];
+    }
+    try {
+        $configClass = \Hyva\Theme\Model\HyvaModulesConfig::class;
+        $expected = $objectManager->get($configClass)->getJson();
+        $path = BP . DIRECTORY_SEPARATOR
+            . trim($configClass::PATH, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR
+            . strtolower($configClass::FILE);
+        if (!is_file($path)) {
+            return ['action' => 'requires_native', 'predicate' => $predicate, 'reason' => 'app/etc/hyva-themes.json is missing'];
+        }
+        if (file_get_contents($path) !== $expected) {
+            return ['action' => 'requires_native', 'predicate' => $predicate, 'reason' => 'app/etc/hyva-themes.json differs from generated content'];
+        }
+        return ['action' => 'predicate_skip', 'predicate' => $predicate, 'reason' => 'app/etc/hyva-themes.json already equals generated content'];
+    } catch (Throwable $e) {
+        return ['action' => 'unknown', 'predicate' => $predicate, 'reason' => 'Hyvä config generation failed: ' . $e->getMessage()];
+    }
+}
+
+/**
  * The direct SQL poison-pill write mirrors Magento's own PoisonPill resource model. It is only
  * equivalent when that implementation is the active preference and nothing intercepts put().
  */
@@ -1266,6 +1294,14 @@ function se_updater_apply_profile_classification(
     }
     if ($mode === 'hyva_default_theme_parent_null') {
         $classification = se_updater_hyva_default_theme_parent_predicate($pdo, $prefix);
+        if ($classification['action'] !== 'predicate_skip') {
+            return se_updater_profile_dirty_classification($profileHandler, $classification['predicate'], $classification['reason']);
+        }
+        $classification['profile'] = se_updater_profile_metadata($profileHandler, $mode);
+        return $classification;
+    }
+    if ($mode === 'hyva_modules_config_file_current') {
+        $classification = se_updater_hyva_modules_config_predicate($objectManager);
         if ($classification['action'] !== 'predicate_skip') {
             return se_updater_profile_dirty_classification($profileHandler, $classification['predicate'], $classification['reason']);
         }
@@ -1519,6 +1555,7 @@ pub enum RecurringProfileMode {
     ThemeRegisteredAndDesignGridCurrent,
     MessageQueuePoisonPillSql,
     HyvaDefaultThemeParentNull,
+    HyvaModulesConfigFileCurrent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

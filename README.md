@@ -1,8 +1,41 @@
-# se-updater
+<p align="center">
+  <img src="assets/se-updater.svg" alt="se-updater logo" width="240">
+</p>
 
-`se-updater` is a Magento-compliant accelerator for `bin/magento setup:upgrade`.
+<p align="center">
+  <a href="https://github.com/speedupmate/se-updater/actions/workflows/rust.yml?query=branch%3Amain">
+    <img src="https://github.com/speedupmate/se-updater/actions/workflows/rust.yml/badge.svg?branch=main" alt="Main build and test status">
+  </a>
+</p>
 
-It does not reimplement Magento setup patches. It decides whether setup work is needed. If work is needed, it delegates to native Magento. If no setup-relevant input changed and DB setup state still matches, it skips native Magento.
+<h1 align="center">se-updater</h1>
+
+<p align="center">A Magento-compliant accelerator for <code>bin/magento setup:upgrade</code>: it skips the upgrade when nothing setup-relevant changed.</p>
+
+<p align="center"><strong>0.3 seconds instead of 46 seconds on a deploy with no setup changes.</strong></p>
+
+<details align="center">
+<summary><strong>Time and money estimate</strong></summary>
+<p align="left">
+
+Most deploys change no module setup code, yet every one of them pays for a full native `setup:upgrade`. On the reference application a native run takes about **46 seconds** and a skip about **0.3 seconds**, so each skipped run saves about **45.7 seconds**. Deploys that do change setup inputs still run native (or the selective path) and save little or nothing.
+
+The table assumes every deploy is a skip, an 8-vCPU AWS CodeBuild Linux `general1.large` runner at **$0.02 per minute** (one billed minute saved per run), and developer time at $75 per hour.
+
+| Scenario | Runs per year | Time saved | Allocated CPU time | AWS build cost saved | Developer time value |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One daily production deployment | 260 | **3.3 hours** | 26.4 vCPU-hours | **$5.20** | **$248** |
+| 10 developers, 20 test pipelines total per day | 5,200 | **66.0 hours** | 528 vCPU-hours | **$104** | **$4,950** |
+
+For 100 deploys with one real setup change: about 83 minutes native every time, about 2 minutes with se-updater.
+
+Estimates only; your numbers depend on the store, the runner and how often setup inputs change.
+</p>
+</details>
+
+## What It Does
+
+It does not reimplement Magento setup patches. It decides whether setup work is needed. If work is needed, it delegates to native Magento. If no setup-relevant input changed and DB setup state still matches, it skips native Magento and replays native-identical output, colours included.
 
 ## Current Result
 
@@ -106,19 +139,70 @@ Controller/Index/Index.php
 
 These are runtime/code-generation concerns, not Magento setup-upgrade work.
 
-## Build
+## Get Started
+
+You need a Magento project with PHP on the `PATH`. Rust is only needed to build from source.
+
+### 1. Install
+
+From a GitHub release (Linux x64 shown; also `linux-arm64`, `macos-x64`, `macos-arm64`):
 
 ```bash
-cd rust/se-updater
+VERSION=v0.1.0
+ASSET=se-updater-${VERSION}-linux-x64.tar.gz
+curl -fsSLO "https://github.com/speedupmate/se-updater/releases/download/${VERSION}/${ASSET}"
+curl -fsSLO "https://github.com/speedupmate/se-updater/releases/download/${VERSION}/${ASSET}.sha256"
+sha256sum -c "${ASSET}.sha256"
+tar -xzf "${ASSET}" se-updater
+```
+
+Linux release binaries are static (musl) and run on any distribution. The recurring profiles are embedded, so the binary can live anywhere.
+
+Or build from source:
+
+```bash
+git clone https://github.com/speedupmate/se-updater.git
+cd se-updater
 cargo build --release
 ```
 
-For local development:
+The executable is created at `target/release/se-updater`.
+
+#### Or build the binary with Docker
+
+No Rust on the Magento host:
 
 ```bash
-cargo build
-cargo test
+docker run --rm \
+  --platform linux/amd64 \
+  -v "$PWD:/src" \
+  -w /src \
+  rust:1-bookworm \
+  cargo build --locked --release
 ```
+
+The binary is written to `target/release/se-updater`. Use `--platform linux/arm64` for ARM64 Linux hosts (AWS Graviton, Apple Silicon). The result is a Linux binary.
+
+### 2. Prime and deploy
+
+Run one native upgrade through se-updater to record trusted state (see [Initial Prime](#initial-prime)), then use it in place of `bin/magento setup:upgrade`:
+
+```bash
+./se-updater --root /path/to/magento prime --keep-generated
+./se-updater --root /path/to/magento upgrade --keep-generated
+```
+
+To keep `bin/magento setup:upgrade` as the command, install the companion module `spmt/magento2-spmt-se-updater` (see [Through `bin/magento`](#through-binmagento-companion-module)).
+
+## Development
+
+```bash
+make ci          # fmt check, clippy -D warnings, tests, release build: the same steps as GitHub CI
+make test
+make fmt
+```
+
+Some tests run PHP (for example a fake `bin/magento`), so PHP 8.4 should be on the `PATH`.
 
 ### CI and releases
 
@@ -378,3 +462,9 @@ patch_list DB changes
 ```
 
 Recurring plan cache key covers the module config XML listed under What Is Tracked, mview changelog maxima and planner code.
+
+## License And Copyright
+
+Copyright © 2026 Anton Siniorg.
+
+se-updater is released under the [MIT License](LICENSE). Use it, improve it, and share it.

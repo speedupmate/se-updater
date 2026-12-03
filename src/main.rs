@@ -229,7 +229,17 @@ fn prime_run_config(command: PrimeCommand, color: bool) -> RunConfig {
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error}");
-        std::process::exit(1);
+        std::process::exit(exit_code(&error));
+    }
+}
+
+/// Process exit code for an error: Magento's own code when native
+/// `setup:upgrade` failed, 1 for everything else (including a native child
+/// killed by a signal, which `run_native_upgrade` reports as 1).
+fn exit_code(error: &Error) -> i32 {
+    match error {
+        Error::NativeExit(code) if *code != 0 => *code,
+        _ => 1,
     }
 }
 
@@ -1795,6 +1805,20 @@ mod tests {
         let skip = decision::explained_change_skip(fixture.decision.clone());
         assert_eq!(skip.action, DecisionAction::Skip);
         assert_eq!(skip.reason, DecisionReason::ManifestChangeExplained);
+    }
+
+    #[test]
+    fn exit_code_preserves_native_code() {
+        assert_eq!(exit_code(&Error::NativeExit(3)), 3);
+        assert_eq!(exit_code(&Error::NativeExit(255)), 255);
+        assert_eq!(exit_code(&Error::NativeExit(0)), 1);
+        assert_eq!(
+            exit_code(&Error::Io {
+                path: PathBuf::from("x"),
+                source: std::io::Error::other("boom"),
+            }),
+            1
+        );
     }
 
     #[test]

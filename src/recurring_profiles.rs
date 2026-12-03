@@ -11,11 +11,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const PROFILE_SCHEMA_VERSION: u32 = 1;
-const PROFILE_DIRS: &[&str] = &[
-    "rust/se-updater/profiles/builtin/recurring",
-    "rust/se-updater/profiles/recurring",
-    ".se-updater/recurring-profiles",
-];
+/// A source checkout of se-updater inside the Magento root. When present, its
+/// profiles are used instead of the copies embedded at build time.
+const CHECKOUT_PROFILES_DIR: &str = "rust/se-updater/profiles";
+const CHECKOUT_PROFILE_DIRS: &[&str] = &["builtin/recurring", "recurring"];
+/// Project-local profiles, always read from disk.
+const LOCAL_PROFILES_DIR: &str = ".se-updater/recurring-profiles";
+/// Path prefix reported for profiles embedded in the binary.
+const EMBEDDED_PREFIX: &str = "embedded:";
+
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_profiles.rs"));
+}
+
+/// One profile file, from disk or embedded in the binary.
+struct ProfileSource {
+    path: PathBuf,
+    embedded: Option<&'static str>,
+}
 
 pub fn build_recurring_plan_with_profiles(root: &Path) -> Result<RecurringPlan> {
     let payload = recurring_profile_payload(root)?;
@@ -47,7 +60,7 @@ fn load_profile_payload_handlers(root: &Path) -> Result<Vec<PlannerProfileHandle
     let installed_packages = read_installed_packages(root)?;
     let profiles = profile_files
         .into_iter()
-        .map(|path| read_profile(&path).map(|profile| (path, profile)))
+        .map(|source| read_profile(&source).map(|profile| (source.path, profile)))
         .collect::<Result<Vec<_>>>()?;
     let mut seen = BTreeSet::new();
     let mut handlers = Vec::new();
@@ -112,8 +125,9 @@ pub fn certify_profiles(root: &Path, manifest: &Manifest) -> Result<Vec<ProfileC
     let module_roots = module_roots_by_name(root, manifest);
     let mut certifications = Vec::new();
 
-    for path in discover_profile_files(root)? {
-        let profile = read_profile(&path)?;
+    for source in discover_profile_files(root)? {
+        let path = source.path.clone();
+        let profile = read_profile(&source)?;
         let installed_version = profile
             .package
             .as_ref()
@@ -205,30 +219,53 @@ fn module_roots_by_name(root: &Path, manifest: &Manifest) -> BTreeMap<String, Pa
         .collect()
 }
 
-fn discover_profile_files(root: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for relative_dir in PROFILE_DIRS {
-        let dir = root.join(relative_dir);
-        if !dir.is_dir() {
-            continue;
+fn discover_profile_files(root: &Path) -> Result<Vec<ProfileSource>> {
+    let mut sources = Vec::new();
+    let checkout = root.join(CHECKOUT_PROFILES_DIR);
+    if checkout.is_dir() {
+        for dir in CHECKOUT_PROFILE_DIRS {
+            push_json_files(&checkout.join(dir), &mut sources)?;
         }
-        for entry in fs::read_dir(&dir).with_path(&dir)? {
-            let entry = entry.with_path(&dir)?;
-            let path = entry.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            {
-                files.push(path);
-            }
-        }
+    } else {
+        sources.extend(
+            embedded::EMBEDDED_PROFILES
+                .iter()
+                .map(|(name, contents)| ProfileSource {
+                    path: PathBuf::from(format!("{EMBEDDED_PREFIX}{name}")),
+                    embedded: Some(contents),
+                }),
+        );
     }
-    files.sort();
-    Ok(files)
+    push_json_files(&root.join(LOCAL_PROFILES_DIR), &mut sources)?;
+    sources.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(sources)
 }
 
-fn read_profile(path: &Path) -> Result<RecurringProfileFile> {
-    let bytes = fs::read(path).with_path(path)?;
+fn push_json_files(dir: &Path, sources: &mut Vec<ProfileSource>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir).with_path(dir)? {
+        let path = entry.with_path(dir)?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            sources.push(ProfileSource {
+                path,
+                embedded: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_profile(source: &ProfileSource) -> Result<RecurringProfileFile> {
+    let path = source.path.as_path();
+    let bytes = match source.embedded {
+        Some(contents) => contents.as_bytes().to_vec(),
+        None => fs::read(path).with_path(path)?,
+    };
     let profile = serde_json::from_slice::<RecurringProfileFile>(&bytes).map_err(|source| {
         Error::RecurringProfileJson {
             path: path.to_path_buf(),
@@ -817,6 +854,67 @@ mod tests {
     }
 
     #[test]
+    fn root_without_checkout_uses_embedded_profiles() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let profiles_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
+        let on_disk = ["builtin/recurring", "recurring"]
+            .iter()
+            .flat_map(|dir| fs::read_dir(profiles_root.join(dir)).expect("profile dir"))
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .expect("entry")
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "json")
+            })
+            .count();
+
+        let sources = discover_profile_files(temp.path()).expect("discover");
+        assert_eq!(sources.len(), on_disk);
+        for source in &sources {
+            assert!(source.path.to_string_lossy().starts_with(EMBEDDED_PREFIX));
+            let name = source.path.to_string_lossy()[EMBEDDED_PREFIX.len()..].to_string();
+            assert_eq!(
+                source.embedded,
+                Some(
+                    fs::read_to_string(profiles_root.join(&name))
+                        .expect("disk copy")
+                        .as_str()
+                ),
+                "{name} differs from the repository copy"
+            );
+            read_profile(source).unwrap_or_else(|error| panic!("{error}"));
+        }
+    }
+
+    #[test]
+    fn checkout_profiles_override_embedded_set() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp
+            .path()
+            .join("rust/se-updater/profiles/builtin/recurring");
+        fs::create_dir_all(&dir).expect("checkout dir");
+        let local = temp.path().join(LOCAL_PROFILES_DIR);
+        fs::create_dir_all(&local).expect("local dir");
+        fs::write(dir.join("one.json"), "{}").expect("checkout profile");
+        fs::write(local.join("two.json"), "{}").expect("local profile");
+
+        let sources = discover_profile_files(temp.path()).expect("discover");
+        let paths = sources
+            .iter()
+            .map(|source| (source.path.clone(), source.embedded.is_some()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            vec![
+                (local.join("two.json"), false),
+                (dir.join("one.json"), false)
+            ]
+        );
+    }
+
+    #[test]
     fn every_shipped_profile_loads_and_validates() {
         let profiles_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
         let mut checked = 0;
@@ -824,8 +922,11 @@ mod tests {
             for entry in fs::read_dir(profiles_root.join(dir)).expect("profile dir") {
                 let path = entry.expect("entry").path();
                 if path.extension().is_some_and(|ext| ext == "json") {
-                    let profile = read_profile(&path)
-                        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                    let profile = read_profile(&ProfileSource {
+                        path: path.clone(),
+                        embedded: None,
+                    })
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
                     checked += profile.handlers.len();
                 }
             }
@@ -841,7 +942,11 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/builtin/recurring");
         for entry in fs::read_dir(dir).expect("built-in dir") {
             let path = entry.expect("entry").path();
-            let profile = read_profile(&path).expect("profile");
+            let profile = read_profile(&ProfileSource {
+                path: path.clone(),
+                embedded: None,
+            })
+            .expect("profile");
             assert!(profile.package.is_none(), "{}", path.display());
             for handler in &profile.handlers {
                 assert!(

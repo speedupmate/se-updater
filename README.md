@@ -32,7 +32,7 @@ On a skip it still performs native side effects for the chosen generated-file mo
 
 ### Recurring Handlers
 
-Magento runs every enabled module's `Setup/Recurring.php` and `Setup/RecurringData.php` on each `setup:upgrade`. Each handler must be covered by a recurring profile (`profiles/builtin/recurring/` for Magento, `profiles/recurring/` for third-party, `.se-updater/recurring-profiles/` in the app root for local additions). A profile:
+Magento runs every enabled module's `Setup/Recurring.php` and `Setup/RecurringData.php` on each `setup:upgrade`. Each handler must be covered by a recurring profile (`profiles/builtin/recurring/` for Magento, `profiles/recurring/` for third-party, `.se-updater/recurring-profiles/` in the app root for local additions). The first two are embedded in the binary at build time; a source checkout at `<root>/rust/se-updater/profiles` takes precedence over the embedded copies. A profile:
 
 - binds the handler to code: `source_sha256` digests of the handler file and/or an exact Composer package version pin (development versions also need digests);
 - names a predicate mode; module-specific modes may only be used for their Magento module;
@@ -119,6 +119,21 @@ For local development:
 cargo build
 cargo test
 ```
+
+### CI and releases
+
+`.github/workflows/rust.yml` runs on pushes and pull requests to `main` and `develop`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` (with PHP 8.4) and a release build.
+
+`.github/workflows/release.yml` runs on a `v*` tag (or manually with an existing tag). The tag must equal `v` + the `Cargo.toml` version. It builds the same targets as fast-di-compile:
+
+| Target | Asset |
+|---|---|
+| `x86_64-unknown-linux-musl` | `se-updater-vX.Y.Z-linux-x64.tar.gz` |
+| `aarch64-unknown-linux-musl` | `se-updater-vX.Y.Z-linux-arm64.tar.gz` |
+| `x86_64-apple-darwin` | `se-updater-vX.Y.Z-macos-x64.tar.gz` |
+| `aarch64-apple-darwin` | `se-updater-vX.Y.Z-macos-arm64.tar.gz` |
+
+Each archive holds `se-updater`, `LICENSE` and `README.md`, with a `.sha256` next to it and an aggregate `sha256sums.txt` on the release.
 
 ## Initial Prime
 

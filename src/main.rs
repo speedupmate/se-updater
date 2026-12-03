@@ -49,7 +49,7 @@ use std::time::Instant;
 use util::normalize_path;
 
 #[derive(Debug, Parser)]
-#[command(name = "se-updater")]
+#[command(name = "se-updater", version)]
 #[command(about = "Magento setup:upgrade accelerator")]
 struct Cli {
     #[arg(long, default_value = ".")]

@@ -12,13 +12,13 @@
 
 <p align="center">A Magento-compliant accelerator for <code>bin/magento setup:upgrade</code>: it skips the upgrade when nothing setup-relevant changed.</p>
 
-<p align="center"><strong>0.3 seconds instead of 46 seconds on a deploy with no setup changes.</strong></p>
+<p align="center"><strong>0.3 seconds instead of 46 seconds on a deploy with no setup changes.</strong><br>(When the recurring plan must be recomputed, a skip takes about 8 seconds.)</p>
 
 <details align="center">
 <summary><strong>Time and money estimate</strong></summary>
 <p align="left">
 
-Most deploys change no module setup code, yet every one of them pays for a full native `setup:upgrade`. On the reference application a native run takes about **46 seconds** and a skip about **0.3 seconds**, so each skipped run saves about **45.7 seconds**. Deploys that do change setup inputs still run native (or the selective path) and save little or nothing.
+Most deploys change no module setup code, yet every one of them pays for a full native `setup:upgrade`. On the reference application a native run takes about **46 seconds**. A skip that reuses the cached recurring plan takes about **0.3 seconds** (median of 67 runs); a skip that has to rerun the recurring planner, for example right after a deploy flushed Magento's caches and something the plan depends on changed, takes about **7.9 seconds** (median of 29 runs). The table uses the cached case, about **45.7 seconds** saved per run. Deploys that do change setup inputs still run native (or the selective path) and save little or nothing.
 
 The table assumes every deploy is a skip, an 8-vCPU AWS CodeBuild Linux `general1.large` runner at **$0.02 per minute** (one billed minute saved per run), and developer time at $75 per hour.
 
@@ -44,6 +44,8 @@ Measured on this application:
 ```text
 native setup:upgrade (default): about 50-56s real
 no-op decision path (manifest + DB probe): about 0.12s real
+skip reusing the cached recurring plan: median 0.3s (67 runs)
+skip that reruns the recurring planner: median 7.9s (29 runs)
 metadata-only new module, selective path: 2.43s real (native: about 50s)
 recurring handlers (live, 2026-12-02): 25 certified = 24 predicate skips + 1 direct SQL
   (includes Adyen_Payment 11.1.0 and Hyva_Theme 1.5.2 schema/data)
@@ -433,17 +435,15 @@ Safe failure behavior is intentional:
 
 Run reports (`var/se-updater/last-decision.json`, `history.jsonl`) use report schema 4.
 
-## Current Verification
+## Verification
 
-```text
-cargo test: 131 passed
-cargo clippy --all-targets: no warnings
-cargo fmt -- --check: passed
-synthesized selective output: byte-identical to recorded native setup:upgrade output, plain and coloured (unit tests)
-live skip (2026-12-02): 0.27s, byte-identical to the coloured native output it replaces (native: 46s)
-native failure: state.json unchanged (unit test with a failing bin/magento)
-profiles (live app, 2026-12-02): 25 handlers certified, exit 0
-```
+`make ci` (and GitHub CI) runs formatting, clippy with `-D warnings` and the test suite. Among other things the tests check that:
+
+- synthesized selective output is byte-identical to a recorded native `setup:upgrade` output, plain and coloured;
+- a failing `bin/magento` leaves `state.json` unchanged;
+- every shipped recurring profile loads and validates, and the embedded copies equal the repository files.
+
+`se-updater profiles` checks recurring handler certification against a live install.
 
 Change-detection matrix covers:
 

@@ -149,7 +149,9 @@ jobs:
           cp LICENSE README.md "dist/package/"
           chmod +x "dist/package/${BIN_NAME}"
 
-          tar -C "dist/package" -czf "dist/${asset_name}.tar.gz" .
+          # Explicit member names: "." would store ./se-updater and break
+          # `tar -xzf <asset> se-updater`.
+          tar -C "dist/package" -czf "dist/${asset_name}.tar.gz" "${BIN_NAME}" LICENSE README.md
           cd dist
           shasum -a 256 "${asset_name}.tar.gz" > "${asset_name}.tar.gz.sha256"
 

@@ -279,6 +279,17 @@ Behavior:
 - If cached native output for the requested generated-file mode is missing, native Magento runs once with live streamed output to refresh output-compatible state.
 - If the tool cannot prove safety, native Magento runs.
 
+### config.php and env.php Changes
+
+Every trusted state records, per top-level key of `app/etc/config.php` and `app/etc/env.php`, a keyed digest (never a value). When either file changes, `changed-plan` explains the difference key by key; the files stop being a global change only when every changed key passes a rule:
+
+- `config.php` `modules`: the only accepted difference is enabling modules that are metadata-only new modules in the same plan (for example enabled by hand before the upgrade). They then take the selective path. Disabling, removing or reordering modules runs native.
+- Config-import sections (`system`, `scopes`, `themes`, and any section another module registers with `ImporterPool`): accepted only when Magento's own check says `app:config:import` has nothing to import, i.e. `sha1(json_encode(section))` of the merged config equals the stored `config_hash` flag. Set `MAGENTO_DC__OVERRIDE` and it runs native.
+- `env.php` keys proven not to be read by `setup:upgrade` or the skip path: `http`, `x-frame-options`, `directories`, `config`, `downloadable_domains`, `cron`, `cron_consumers_runner`.
+- Every other key (`db`, `crypt`, `queue`, `cache`, `cache_types`, `session`, `lock`, `MAGE_MODE`, `install`, `resource`, `remote_storage`, `backend`, unknown keys) runs native, as does a state without the per-key baseline (recorded before state schema 5).
+
+Any explained change except neutral `env.php` keys forces a fresh recurring plan.
+
 ### composer.lock Changes
 
 A `composer.lock` change no longer always forces native. `changed-plan` diffs the lock against the package baseline recorded with the last successful state and explains each changed package:

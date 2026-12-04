@@ -240,7 +240,10 @@ pub fn explained_change_touches_code(plan: &ChangedPlan) -> bool {
         lock.packages
             .iter()
             .any(|package| package.verdict != PackageVerdict::Neutral)
-    })
+    }) || plan
+        .config_files
+        .as_ref()
+        .is_some_and(|config| config.touches_setup_inputs())
 }
 
 fn db_state_matches_baseline(state: Option<&State>, db_state: Option<&DbState>) -> bool {

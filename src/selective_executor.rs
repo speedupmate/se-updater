@@ -548,6 +548,7 @@ mod tests {
             }],
             summary: ChangedPlanSummary::default(),
             composer_lock: None,
+            config_files: None,
         }
     }
 

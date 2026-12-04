@@ -1547,6 +1547,19 @@ fn print_changed_plan(plan: &ChangedPlan) {
         }
     }
 
+    if let Some(config) = &plan.config_files {
+        println!("config_files_explained: {}", config.explained);
+        for key in &config.keys {
+            println!(
+                "  - {} {} {}: {:?} - {}",
+                key.file, key.change, key.key, key.verdict, key.reason
+            );
+        }
+        for blocker in &config.blockers {
+            println!("  blocker: {blocker}");
+        }
+    }
+
     if plan.global_changes.is_empty() {
         println!("global_changes: none");
     } else {

@@ -442,6 +442,10 @@ Safe failure behavior is intentional:
 - Native Magento failed: se-updater exits with Magento's exit code and `state.json` is left unchanged.
 - Bookkeeping failed after the work was done (native succeeded, or a skip or selective run completed its side effects): rebuilding the manifest, probing the DB, writing `state.json` or writing the run report prints `warning: …` on stderr, is recorded in `outcome.warnings` where possible, and the run still exits 0. An unwritten `state.json` keeps the previous trusted state, so the next run decides against it (it either still matches or goes native).
 
+### PHP binary
+
+se-updater runs PHP for its embedded scripts and for native `bin/magento setup:upgrade`. By default that is `php` from `PATH`. `SE_UPDATER_PHP=/path/to/php` selects another binary for all of them (used as the program name only, never through a shell); a value that cannot be started is an error naming the variable. Run reports record it as the first word of `native_command`, `doctor` prints the binary and its version, and the PHP version and binary are part of the recurring plan cache key, so a plan computed under one PHP is not reused under another. The companion module sets `SE_UPDATER_PHP` to the PHP running `bin/magento`.
+
 ### Error text and debugging
 
 Errors from embedded PHP scripts are reported as `ExceptionClass: message (file:line)`. Stack traces, including PHP's own `Stack trace:` blocks, are never printed or stored by default; `SE_UPDATER_DEBUG=1` prints them to stderr (they are still not stored). Error text stored in a run report (error fields, fallbacks, warnings) is capped at 4 KB with a truncation marker.

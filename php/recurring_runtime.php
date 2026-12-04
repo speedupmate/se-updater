@@ -189,8 +189,11 @@ $sections[] = se_updater_query_section(
 );
 // Read by the ServicesId predicate through ServicesConfig::getCloudId().
 $cloudProject = getenv('MAGENTO_CLOUD_PROJECT');
+// The PHP running the planner: a plan computed under one PHP is not reused under another.
 $sections[] = se_updater_section('environment', [
     ['name' => 'MAGENTO_CLOUD_PROJECT', 'value' => $cloudProject === false ? null : (string)$cloudProject],
+    ['name' => 'PHP_VERSION', 'value' => PHP_VERSION],
+    ['name' => 'PHP_BINARY', 'value' => PHP_BINARY],
 ]);
 $sections[] = se_updater_table_section(
     $pdo,

@@ -11,10 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const PROFILE_SCHEMA_VERSION: u32 = 1;
-/// A source checkout of se-updater inside the Magento root. When present, its
-/// profiles are used instead of the copies embedded at build time.
-const CHECKOUT_PROFILES_DIR: &str = "rust/se-updater/profiles";
-const CHECKOUT_PROFILE_DIRS: &[&str] = &["builtin/recurring", "recurring"];
+/// Environment variable naming a profiles directory (a se-updater source checkout's
+/// `profiles/`) to read instead of the profiles embedded at build time. Read by main only.
+pub const PROFILES_DIR_ENV: &str = "SE_UPDATER_PROFILES_DIR";
+/// Subdirectories of a profiles directory, as embedded by build.rs.
+const PROFILE_SUBDIRS: &[&str] = &["builtin/recurring", "recurring"];
 /// Project-local profiles, always read from disk.
 const LOCAL_PROFILES_DIR: &str = ".se-updater/recurring-profiles";
 /// Path prefix reported for profiles embedded in the binary.
@@ -30,8 +31,11 @@ struct ProfileSource {
     embedded: Option<&'static str>,
 }
 
-pub fn build_recurring_plan_with_profiles(root: &Path) -> Result<RecurringPlan> {
-    let payload = recurring_profile_payload(root)?;
+pub fn build_recurring_plan_with_profiles(
+    root: &Path,
+    profiles_dir: Option<&Path>,
+) -> Result<RecurringPlan> {
+    let payload = recurring_profile_payload(root, profiles_dir)?;
     build_recurring_plan_with_profile_payload(root, payload.as_deref())
 }
 
@@ -42,8 +46,12 @@ pub fn build_recurring_plan_with_profile_payload(
     crate::recurring::build_recurring_plan_with_profile_payload(root, profile_payload)
 }
 
-pub fn recurring_profile_payload(root: &Path) -> Result<Option<String>> {
-    let profile_handlers = load_profile_payload_handlers(root)?;
+/// `profiles_dir` replaces the embedded profiles (see `PROFILES_DIR_ENV`); `None` uses them.
+pub fn recurring_profile_payload(
+    root: &Path,
+    profiles_dir: Option<&Path>,
+) -> Result<Option<String>> {
+    let profile_handlers = load_profile_payload_handlers(root, profiles_dir)?;
     if profile_handlers.is_empty() {
         Ok(None)
     } else {
@@ -51,8 +59,11 @@ pub fn recurring_profile_payload(root: &Path) -> Result<Option<String>> {
     }
 }
 
-fn load_profile_payload_handlers(root: &Path) -> Result<Vec<PlannerProfileHandler>> {
-    let profile_files = discover_profile_files(root)?;
+fn load_profile_payload_handlers(
+    root: &Path,
+    profiles_dir: Option<&Path>,
+) -> Result<Vec<PlannerProfileHandler>> {
+    let profile_files = discover_profile_files(root, profiles_dir)?;
     if profile_files.is_empty() {
         return Ok(Vec::new());
     }
@@ -120,12 +131,16 @@ pub struct ProfileCertification {
 
 /// Checks every profile handler against the installed code without bootstrapping Magento.
 /// Invalid profiles are returned as errors, exactly as the recurring gate would see them.
-pub fn certify_profiles(root: &Path, manifest: &Manifest) -> Result<Vec<ProfileCertification>> {
+pub fn certify_profiles(
+    root: &Path,
+    profiles_dir: Option<&Path>,
+    manifest: &Manifest,
+) -> Result<Vec<ProfileCertification>> {
     let installed_packages = read_installed_packages(root)?;
     let module_roots = module_roots_by_name(root, manifest);
     let mut certifications = Vec::new();
 
-    for source in discover_profile_files(root)? {
+    for source in discover_profile_files(root, profiles_dir)? {
         let path = source.path.clone();
         let profile = read_profile(&source)?;
         let installed_version = profile
@@ -219,12 +234,17 @@ fn module_roots_by_name(root: &Path, manifest: &Manifest) -> BTreeMap<String, Pa
         .collect()
 }
 
-fn discover_profile_files(root: &Path) -> Result<Vec<ProfileSource>> {
+fn discover_profile_files(root: &Path, profiles_dir: Option<&Path>) -> Result<Vec<ProfileSource>> {
     let mut sources = Vec::new();
-    let checkout = root.join(CHECKOUT_PROFILES_DIR);
-    if checkout.is_dir() {
-        for dir in CHECKOUT_PROFILE_DIRS {
-            push_json_files(&checkout.join(dir), &mut sources)?;
+    if let Some(profiles_dir) = profiles_dir {
+        if !profiles_dir.is_dir() {
+            return Err(Error::RecurringProfileInvalid {
+                path: profiles_dir.to_path_buf(),
+                message: format!("{PROFILES_DIR_ENV} is not a directory"),
+            });
+        }
+        for dir in PROFILE_SUBDIRS {
+            push_json_files(&profiles_dir.join(dir), &mut sources)?;
         }
     } else {
         sources.extend(
@@ -726,13 +746,22 @@ struct InstalledPackage {
 mod tests {
     use super::*;
 
+    /// Tests keep writing profiles where a checkout used to live and pass that directory
+    /// explicitly, as main does with SE_UPDATER_PROFILES_DIR.
+    fn test_profiles_dir(root: &Path) -> Option<PathBuf> {
+        let dir = root.join("rust/se-updater/profiles");
+        dir.is_dir().then_some(dir)
+    }
+
     #[test]
     fn profile_payload_includes_matching_package_handler() {
         let temp = tempfile::tempdir().expect("tempdir");
         write_installed_json(temp.path(), "adyen/module-payment", "10.10.1");
         write_profile(temp.path(), config_fanout_profile());
 
-        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+        let handlers =
+            load_profile_payload_handlers(temp.path(), test_profiles_dir(temp.path()).as_deref())
+                .expect("profile payload");
 
         assert_eq!(handlers.len(), 1);
         assert_eq!(handlers[0].module, "Adyen_Payment");
@@ -750,7 +779,9 @@ mod tests {
         write_installed_json(temp.path(), "adyen/module-payment", "10.10.2");
         write_profile(temp.path(), config_fanout_profile());
 
-        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+        let handlers =
+            load_profile_payload_handlers(temp.path(), test_profiles_dir(temp.path()).as_deref())
+                .expect("profile payload");
 
         assert!(handlers.is_empty());
     }
@@ -773,7 +804,9 @@ mod tests {
             }"#,
         );
 
-        let error = load_profile_payload_handlers(temp.path()).expect_err("invalid profile");
+        let error =
+            load_profile_payload_handlers(temp.path(), test_profiles_dir(temp.path()).as_deref())
+                .expect_err("invalid profile");
 
         assert!(error
             .to_string()
@@ -799,7 +832,9 @@ mod tests {
             }"#,
         );
 
-        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+        let handlers =
+            load_profile_payload_handlers(temp.path(), test_profiles_dir(temp.path()).as_deref())
+                .expect("profile payload");
 
         assert_eq!(handlers.len(), 1);
         assert_eq!(handlers[0].module, "Magento_MessageQueue");
@@ -832,7 +867,9 @@ mod tests {
             }"#,
         );
 
-        let handlers = load_profile_payload_handlers(temp.path()).expect("profile payload");
+        let handlers =
+            load_profile_payload_handlers(temp.path(), test_profiles_dir(temp.path()).as_deref())
+                .expect("profile payload");
 
         assert_eq!(handlers.len(), 1);
         assert_eq!(handlers[0].module, "Magento_Catalog");
@@ -854,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn root_without_checkout_uses_embedded_profiles() {
+    fn without_profiles_dir_embedded_profiles_are_used_even_with_a_checkout() {
         let temp = tempfile::tempdir().expect("tempdir");
         let profiles_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles");
         let on_disk = ["builtin/recurring", "recurring"]
@@ -870,7 +907,14 @@ mod tests {
             })
             .count();
 
-        let sources = discover_profile_files(temp.path()).expect("discover");
+        // A checkout inside the Magento root no longer overrides the embedded profiles.
+        let checkout = temp
+            .path()
+            .join("rust/se-updater/profiles/builtin/recurring");
+        fs::create_dir_all(&checkout).expect("checkout dir");
+        fs::write(checkout.join("ignored.json"), "{}").expect("checkout profile");
+
+        let sources = discover_profile_files(temp.path(), None).expect("discover");
         assert_eq!(sources.len(), on_disk);
         for source in &sources {
             assert!(source.path.to_string_lossy().starts_with(EMBEDDED_PREFIX));
@@ -889,18 +933,17 @@ mod tests {
     }
 
     #[test]
-    fn checkout_profiles_override_embedded_set() {
+    fn profiles_dir_overrides_embedded_set() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let dir = temp
-            .path()
-            .join("rust/se-updater/profiles/builtin/recurring");
-        fs::create_dir_all(&dir).expect("checkout dir");
+        let profiles = temp.path().join("dev-profiles");
+        let dir = profiles.join("builtin/recurring");
+        fs::create_dir_all(&dir).expect("profiles dir");
         let local = temp.path().join(LOCAL_PROFILES_DIR);
         fs::create_dir_all(&local).expect("local dir");
         fs::write(dir.join("one.json"), "{}").expect("checkout profile");
         fs::write(local.join("two.json"), "{}").expect("local profile");
 
-        let sources = discover_profile_files(temp.path()).expect("discover");
+        let sources = discover_profile_files(temp.path(), Some(&profiles)).expect("discover");
         let paths = sources
             .iter()
             .map(|source| (source.path.clone(), source.embedded.is_some()))
@@ -912,6 +955,15 @@ mod tests {
                 (dir.join("one.json"), false)
             ]
         );
+    }
+
+    #[test]
+    fn profiles_dir_that_is_not_a_directory_is_an_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let error = discover_profile_files(temp.path(), Some(&temp.path().join("missing")))
+            .err()
+            .expect("missing dir is an error");
+        assert!(error.to_string().contains(PROFILES_DIR_ENV), "{error}");
     }
 
     #[test]
@@ -1045,9 +1097,10 @@ mod tests {
             ),
         );
 
-        let error = load_profile_payload_handlers(temp.path())
-            .expect_err("invalid scope")
-            .to_string();
+        let error =
+            load_profile_payload_handlers(temp.path(), test_profiles_dir(temp.path()).as_deref())
+                .expect_err("invalid scope")
+                .to_string();
         assert!(error.contains("target_scope"), "{error}");
     }
 
@@ -1065,9 +1118,10 @@ mod tests {
             ),
         );
 
-        let payload = recurring_profile_payload(temp.path())
-            .expect("payload")
-            .expect("some payload");
+        let payload =
+            recurring_profile_payload(temp.path(), test_profiles_dir(temp.path()).as_deref())
+                .expect("payload")
+                .expect("some payload");
         assert!(payload.contains(&format!(r#""source_sha256":["{digest}"]"#)));
     }
 
@@ -1130,7 +1184,8 @@ mod tests {
             "app/code/Magento/Indexer/registration.php",
             "vendor/adyen/module-payment/registration.php",
         ]);
-        let results = certify_profiles(root, &manifest).expect("certifications");
+        let results = certify_profiles(root, test_profiles_dir(root).as_deref(), &manifest)
+            .expect("certifications");
         let status = |module: &str| {
             results
                 .iter()
@@ -1217,7 +1272,7 @@ mod tests {
     fn load_single_profile(contents: &str) -> String {
         let temp = tempfile::tempdir().expect("tempdir");
         write_built_in_profile(temp.path(), contents);
-        load_profile_payload_handlers(temp.path())
+        load_profile_payload_handlers(temp.path(), test_profiles_dir(temp.path()).as_deref())
             .expect_err("profile should be rejected")
             .to_string()
     }

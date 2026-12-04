@@ -285,7 +285,20 @@ fn exit_code(error: &Error) -> i32 {
     }
 }
 
+/// `SE_UPDATER_PHP`, when set and not empty, is the PHP binary for every embedded script and
+/// for native setup:upgrade. The only place the variable is read.
+fn php_binary_from_env() -> php::PhpBinary {
+    match std::env::var(php::PHP_ENV) {
+        Ok(path) if !path.is_empty() => php::PhpBinary {
+            path,
+            from_env: true,
+        },
+        _ => php::PhpBinary::default(),
+    }
+}
+
 fn run() -> Result<()> {
+    php::set_binary(php_binary_from_env());
     let cli = Cli::parse();
     let root = cli.root.canonicalize().unwrap_or(cli.root);
     let color = cli.color.resolve();
@@ -565,6 +578,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     }
 
     let native_upgrade = NativeUpgrade {
+        php: php::binary(),
         keep_generated: config.keep_generated,
         color: config.color,
         extra_args: config.native_args.clone(),
@@ -1402,6 +1416,7 @@ fn print_doctor(report: &doctor::DoctorReport) {
     print_doctor_check("runtime_writable", &report.runtime_writable);
     print_doctor_check("php_payloads", &report.php_payloads);
     print_doctor_check("file_modes", &report.file_modes);
+    print_doctor_check("php", &report.php);
     if let Some(hash) = &report.manifest_hash {
         println!("manifest_hash: {hash}");
     }
@@ -2372,6 +2387,7 @@ mod tests {
             FastPath::FallBack => run_native_path(
                 &root,
                 &NativeUpgrade {
+                    php: php::PhpBinary::default(),
                     keep_generated: true,
                     color: false,
                     extra_args: Vec::new(),

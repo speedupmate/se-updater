@@ -7,6 +7,8 @@ use std::thread::{self, JoinHandle};
 
 #[derive(Debug, Clone)]
 pub struct NativeUpgrade {
+    /// PHP binary for `bin/magento` (SE_UPDATER_PHP, else `php`).
+    pub php: crate::php::PhpBinary,
     pub keep_generated: bool,
     /// Ask Magento for ANSI colours (`--ansi`); it cannot detect our terminal through the pipe.
     pub color: bool,
@@ -56,7 +58,7 @@ impl NativeUpgrade {
 
     pub fn command_preview(&self) -> Vec<String> {
         let mut command = vec![
-            "php".to_string(),
+            self.php.path.clone(),
             "bin/magento".to_string(),
             "setup:upgrade".to_string(),
         ];
@@ -91,7 +93,9 @@ fn native_command(root: &Path, upgrade: &NativeUpgrade) -> Command {
 pub fn run_native_upgrade(root: &Path, upgrade: &NativeUpgrade) -> Result<NativeOutput> {
     let mut command = native_command(root, upgrade);
 
-    let mut child = command.spawn().map_err(Error::NativeStart)?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| Error::NativeStart(upgrade.php.start_error(error)))?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
     let stdout_thread = stream_pipe(stdout, StreamTarget::Stdout);
@@ -350,6 +354,7 @@ mod tests {
     #[test]
     fn native_command_requests_ansi_only_with_colour() {
         let mut upgrade = NativeUpgrade {
+            php: crate::php::PhpBinary::default(),
             keep_generated: true,
             color: false,
             extra_args: Vec::new(),
@@ -422,6 +427,7 @@ mod tests {
         let command = native_command(
             Path::new("/tmp"),
             &NativeUpgrade {
+                php: crate::php::PhpBinary::default(),
                 keep_generated: true,
                 color: false,
                 extra_args: Vec::new(),
@@ -440,6 +446,7 @@ mod tests {
     #[test]
     fn command_preview_includes_keep_generated_before_extra_args() {
         let upgrade = NativeUpgrade {
+            php: crate::php::PhpBinary::default(),
             keep_generated: true,
             color: false,
             extra_args: vec!["--no-interaction".to_string()],
@@ -461,6 +468,7 @@ mod tests {
     #[test]
     fn no_extra_args_is_safe_for_skip_gate() {
         let upgrade = NativeUpgrade {
+            php: crate::php::PhpBinary::default(),
             keep_generated: false,
             color: false,
             extra_args: Vec::new(),

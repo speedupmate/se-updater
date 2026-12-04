@@ -18,6 +18,7 @@ pub struct DoctorReport {
     pub runtime_writable: DoctorCheck,
     pub php_payloads: DoctorCheck,
     pub file_modes: DoctorCheck,
+    pub php: DoctorCheck,
     pub manifest_hash: Option<String>,
     pub db_hash: Option<String>,
     pub state_manifest_hash: Option<String>,
@@ -123,6 +124,7 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
     let runtime_writable = check_runtime_writable(root, &mut issues);
     let php_payloads = check_php_payloads(root, &mut issues);
     let file_modes = check_file_modes(root, &mut issues);
+    let php = check_php(&mut issues);
     let ok = issues.is_empty();
 
     DoctorReport {
@@ -135,11 +137,43 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
         runtime_writable,
         php_payloads,
         file_modes,
+        php,
         manifest_hash,
         db_hash,
         state_manifest_hash,
         state_db_hash,
         issues,
+    }
+}
+
+/// The PHP binary se-updater runs (SE_UPDATER_PHP or `php`) and its version line.
+fn check_php(issues: &mut Vec<String>) -> DoctorCheck {
+    let binary = crate::php::binary();
+    match std::process::Command::new(&binary.path).arg("-v").output() {
+        Ok(output) if output.status.success() => {
+            let version = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            DoctorCheck::ok(format!("{} ({version})", binary.path))
+        }
+        Ok(output) => {
+            let message = format!("{} -v exited with {:?}", binary.path, output.status.code());
+            issues.push(message.clone());
+            DoctorCheck {
+                ok: false,
+                detail: message,
+            }
+        }
+        Err(error) => {
+            let message = binary.start_error(error).to_string();
+            issues.push(message.clone());
+            DoctorCheck {
+                ok: false,
+                detail: message,
+            }
+        }
     }
 }
 

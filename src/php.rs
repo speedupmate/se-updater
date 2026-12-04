@@ -33,14 +33,66 @@ pub fn tmp_dir(root: &Path) -> PathBuf {
     root.join("var/se-updater/tmp")
 }
 
+/// Environment variable naming the PHP binary (read by main only).
+pub const PHP_ENV: &str = "SE_UPDATER_PHP";
+
+/// The PHP binary for embedded scripts and native setup:upgrade. Used as argv[0] only: no
+/// shell, no word splitting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhpBinary {
+    pub path: String,
+    /// Chosen through SE_UPDATER_PHP (named in start errors).
+    pub from_env: bool,
+}
+
+impl Default for PhpBinary {
+    fn default() -> Self {
+        Self {
+            path: "php".to_string(),
+            from_env: false,
+        }
+    }
+}
+
+impl PhpBinary {
+    /// A start failure that says which binary and where it came from.
+    pub fn start_error(&self, error: io::Error) -> io::Error {
+        let source = if self.from_env {
+            format!("PHP binary {:?} from {PHP_ENV}", self.path)
+        } else {
+            format!(
+                "{:?} from PATH (set {PHP_ENV} to choose a binary)",
+                self.path
+            )
+        };
+        io::Error::new(error.kind(), format!("cannot start {source}: {error}"))
+    }
+}
+
+static BINARY: std::sync::OnceLock<PhpBinary> = std::sync::OnceLock::new();
+
+/// Set once by main from SE_UPDATER_PHP; until then (and in tests) `php` from PATH.
+pub fn set_binary(binary: PhpBinary) {
+    let _ = BINARY.set(binary);
+}
+
+pub fn binary() -> PhpBinary {
+    BINARY.get().cloned().unwrap_or_default()
+}
+
 /// Runs a script with `root` as working directory and waits for it.
 pub fn run(root: &Path, run: PhpRun<'_>) -> io::Result<Output> {
+    run_with_binary(&binary(), root, run)
+}
+
+/// `run` with an explicit binary (tests pass a fake one without touching process state).
+pub fn run_with_binary(binary: &PhpBinary, root: &Path, run: PhpRun<'_>) -> io::Result<Output> {
     let mut payload_files = Vec::with_capacity(run.payloads.len());
     for (name, contents) in run.payloads {
         payload_files.push(((*name).to_string(), PayloadFile::create(root, contents)?));
     }
 
-    let mut command = Command::new("php");
+    let mut command = Command::new(&binary.path);
     if run.display_errors_stderr {
         command.arg("-d").arg("display_errors=stderr");
     }
@@ -63,7 +115,15 @@ pub fn run(root: &Path, run: PhpRun<'_>) -> io::Result<Output> {
         std::borrow::Cow::Borrowed(run.script)
     };
 
-    let output = spawn_with_script(command, source.as_bytes());
+    let output = spawn_with_script(command, source.as_bytes()).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound
+            || error.kind() == io::ErrorKind::PermissionDenied
+        {
+            binary.start_error(error)
+        } else {
+            error
+        }
+    });
     drop(payload_files);
     output.map(|mut output| {
         output.stderr = strip_traces(&output.stderr, debug_enabled());
@@ -323,5 +383,60 @@ mod tests {
             !stderr.contains("Stack trace") && !stderr.contains("#0"),
             "{stderr}"
         );
+    }
+
+    #[test]
+    fn the_given_binary_is_the_one_executed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fake = temp.path().join("fake php");
+        fs::write(&fake, "#!/bin/sh\ncat >/dev/null\necho \"fake-php $*\"\n").expect("fake");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let binary = PhpBinary {
+            path: fake.to_string_lossy().to_string(),
+            from_env: true,
+        };
+
+        let output = run_with_binary(
+            &binary,
+            temp.path(),
+            PhpRun {
+                script: "<?php echo 1;",
+                with_connect: false,
+                display_errors_stderr: true,
+                env: &[],
+                payloads: &[],
+            },
+        )
+        .expect("fake runs");
+
+        // A path with a space works: argv[0], no shell.
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "fake-php -d display_errors=stderr\n"
+        );
+    }
+
+    #[test]
+    fn an_unstartable_binary_names_the_variable() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let binary = PhpBinary {
+            path: "/nonexistent/php8.9".to_string(),
+            from_env: true,
+        };
+        let error = run_with_binary(
+            &binary,
+            temp.path(),
+            PhpRun {
+                script: "<?php",
+                with_connect: false,
+                display_errors_stderr: false,
+                env: &[],
+                payloads: &[],
+            },
+        )
+        .expect_err("cannot start");
+        assert!(error.to_string().contains(PHP_ENV), "{error}");
+        assert!(error.to_string().contains("/nonexistent/php8.9"), "{error}");
     }
 }

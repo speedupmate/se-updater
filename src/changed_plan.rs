@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Version 3 adds the composer.lock explanation and the no_setup_change recommendation.
-pub const CHANGED_PLAN_SCHEMA_VERSION: u32 = 3;
+pub const CHANGED_PLAN_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangedPlan {
@@ -25,6 +25,10 @@ pub struct ChangedPlan {
     /// explained without native setup. An explained lock change is not listed in global_changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composer_lock: Option<ComposerLockExplanation>,
+    /// Present when config.php or env.php changed: which top-level keys changed and whether
+    /// that can be explained. Explained config files are not listed in global_changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_files: Option<crate::config_files::ConfigFilesExplanation>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -185,6 +189,7 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
             modules: Vec::new(),
             summary: ChangedPlanSummary::default(),
             composer_lock: None,
+            config_files: None,
         };
     };
 
@@ -204,6 +209,7 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
             modules: Vec::new(),
             summary: ChangedPlanSummary::default(),
             composer_lock: None,
+            config_files: None,
         };
     }
 
@@ -270,12 +276,25 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
         global_changes.retain(|input| input.kind != Some(ManifestEntryKind::ComposerLock));
     }
 
+    let is_config_file = |input: &ChangedInput| {
+        matches!(
+            input.kind,
+            Some(ManifestEntryKind::AppConfig | ManifestEntryKind::EnvConfig)
+        )
+    };
+    let config_changed = global_changes.iter().any(is_config_file);
+    let config_files = config_changed.then(|| explain_config_files(root, current, state, &modules));
+    let config_explained = config_files.as_ref().is_some_and(|config| config.explained);
+    if config_explained {
+        global_changes.retain(|input| !is_config_file(input));
+    }
+
     // An empty module list must not count as "all modules are candidates": a changed manifest
     // hash with no attributable diff is unexplained and stays native. The one exception is a
     // composer.lock change that was explained package by package.
     let recommendation = if !global_changes.is_empty() {
         ChangedPlanRecommendation::NativeFallback
-    } else if modules.is_empty() && lock_explained {
+    } else if modules.is_empty() && (lock_explained || config_explained) {
         ChangedPlanRecommendation::NoSetupChange
     } else if !modules.is_empty()
         && modules.iter().all(|module| {
@@ -300,7 +319,47 @@ pub fn build_changed_plan(root: &Path, current: &Manifest, state: Option<&State>
         modules,
         summary,
         composer_lock,
+        config_files,
     }
+}
+
+/// Explains a config.php/env.php change key by key (see config_files::explain_config_change).
+fn explain_config_files(
+    root: &Path,
+    current_manifest: &Manifest,
+    state: &State,
+    modules: &[ChangedModule],
+) -> crate::config_files::ConfigFilesExplanation {
+    let metadata_only_new_modules = modules
+        .iter()
+        .filter(|module| {
+            module.classification == ChangedModuleClassification::MetadataOnlyNewModule
+        })
+        .map(|module| module.module.clone())
+        .collect();
+    let current =
+        crate::config_files::read_config_files_snapshot(root).map_err(|error| error.to_string());
+    let import_sections = current.as_ref().map_err(Clone::clone).and_then(|snapshot| {
+        let roots = crate::recurring_profiles::module_roots_by_name(root, current_manifest);
+        let enabled_roots = snapshot
+            .config_php
+            .modules
+            .iter()
+            .filter(|module| module.enabled == 1)
+            .filter_map(|module| roots.get(&module.name).cloned())
+            .collect::<Vec<_>>();
+        crate::config_files::importer_sections(&enabled_roots)
+    });
+    crate::config_files::explain_config_change(
+        state.last_success_config_files.as_ref(),
+        current.as_ref().map_err(Clone::clone),
+        &metadata_only_new_modules,
+        import_sections,
+        |sections| {
+            crate::config_files::check_config_import(root, sections)
+                .map_err(|error| error.to_string())
+        },
+    )
 }
 
 /// Explains a composer.lock change package by package. Anything not clearly unable to affect
@@ -1393,7 +1452,7 @@ mod tests {
 
         let plan = case.plan();
 
-        assert_eq!(plan.schema_version, 3);
+        assert_eq!(plan.schema_version, CHANGED_PLAN_SCHEMA_VERSION);
         assert_eq!(
             plan.recommendation,
             ChangedPlanRecommendation::NoSetupChange

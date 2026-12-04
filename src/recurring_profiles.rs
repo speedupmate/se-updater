@@ -218,7 +218,7 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn module_roots_by_name(root: &Path, manifest: &Manifest) -> BTreeMap<String, PathBuf> {
+pub(crate) fn module_roots_by_name(root: &Path, manifest: &Manifest) -> BTreeMap<String, PathBuf> {
     manifest
         .entries
         .iter()

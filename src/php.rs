@@ -63,16 +63,29 @@ pub fn run(root: &Path, run: PhpRun<'_>) -> io::Result<Output> {
         std::borrow::Cow::Borrowed(run.script)
     };
 
+    let output = spawn_with_script(command, source.as_bytes());
+    drop(payload_files);
+    output
+}
+
+/// Spawns `command`, writes `script` to its stdin and always waits for it. When PHP stops
+/// reading early (it failed before executing anything) the write fails with a broken pipe;
+/// the child's own exit code and stderr are then the useful result, so they are returned.
+fn spawn_with_script(mut command: Command, script: &[u8]) -> io::Result<Output> {
     let mut child = command.spawn()?;
     // PHP reads the whole script before it executes anything, so nothing is written to the
     // stdout/stderr pipes while we are still writing stdin.
-    {
+    let write_result = {
         let mut stdin = child.stdin.take().expect("stdin is piped");
-        stdin.write_all(source.as_bytes())?;
+        stdin.write_all(script)
+    };
+    let output = child.wait_with_output()?;
+    match write_result {
+        Ok(()) => Ok(output),
+        // The child failed on its own; its exit status and stderr say why.
+        Err(_) if !output.status.success() => Ok(output),
+        Err(error) => Err(error),
     }
-    let output = child.wait_with_output();
-    drop(payload_files);
-    output
 }
 
 /// A payload file, removed on drop.
@@ -103,13 +116,21 @@ impl PayloadFile {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .and_then(|mut file| file.write_all(contents.as_bytes()))
-            .map_err(|error| context(error, &path))?;
-        Ok(Self { path })
+        // Only the se-updater user needs to read payloads.
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|error| context(error, &path))?
+        };
+        // Tracked before writing, so a failed write still removes the file on drop.
+        let payload = Self { path };
+        file.write_all(contents.as_bytes())
+            .map_err(|error| context(error, &payload.path))?;
+        Ok(payload)
     }
 }
 
@@ -183,5 +204,35 @@ mod tests {
         .expect_err("payload cannot be written");
 
         assert!(error.to_string().contains("var/se-updater/tmp"), "{error}");
+    }
+
+    #[test]
+    fn payload_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let payload = PayloadFile::create(temp.path(), "{}").expect("payload");
+        let mode = fs::metadata(&payload.path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn child_error_survives_a_broken_pipe() {
+        // A "PHP" that fails before reading its script, with a script larger than the pipe.
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("echo 'PHP Fatal: cannot start' >&2; exit 3")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let script = vec![b'x'; 4 * 1024 * 1024];
+
+        let output = spawn_with_script(command, &script).expect("child result, not EPIPE");
+
+        assert_eq!(output.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot start"));
     }
 }

@@ -235,4 +235,52 @@ mod tests {
             },
         }
     }
+
+    /// DB probe against a real MySQL (skipped without SE_UPDATER_TEST_DB_HOST): the same rows
+    /// read with and without driver_options give the same state; a new patch changes it.
+    #[test]
+    fn db_probe_reads_fixture_schema_with_and_without_driver_options() {
+        let Some(db) = crate::test_db::test_db() else {
+            return;
+        };
+        let mut fixture = db.fixture(false);
+        fixture.create_table(
+            "setup_module",
+            "module VARCHAR(50) PRIMARY KEY, schema_version VARCHAR(50), data_version VARCHAR(50)",
+        );
+        fixture.create_table(
+            "patch_list",
+            "patch_id INT AUTO_INCREMENT PRIMARY KEY, patch_name VARCHAR(1024)",
+        );
+        fixture.exec(&[
+            "INSERT INTO {p}setup_module VALUES ('Acme_Foo', '1.0.0', '1.0.0')",
+            "INSERT INTO {p}patch_list (patch_name) VALUES ('One')",
+        ]);
+
+        let plain = read_db_state(&fixture.root()).expect("db probe");
+        assert_eq!(
+            plain.setup_module.table,
+            format!("{}setup_module", fixture.prefix)
+        );
+        assert_eq!(plain.setup_module.rows, 1);
+        assert_eq!(plain.patch_list.rows, 1);
+        assert_eq!(plain.connection.table_prefix, fixture.prefix);
+
+        fixture.enable_driver_options();
+        let applied = fixture.query_json(&[], Some("SELECT @se_updater_driver_option AS v"));
+        assert_eq!(
+            applied[0]["v"].to_string().trim_matches('"'),
+            "42",
+            "driver_options reach PDO"
+        );
+        let with_options = read_db_state(&fixture.root()).expect("db probe with driver_options");
+        assert_eq!(
+            with_options.hash, plain.hash,
+            "driver_options do not change what is read"
+        );
+
+        fixture.exec(&["INSERT INTO {p}patch_list (patch_name) VALUES ('Two')"]);
+        let changed = read_db_state(&fixture.root()).expect("db probe");
+        assert_ne!(changed.hash, plain.hash, "a new patch changes the hash");
+    }
 }

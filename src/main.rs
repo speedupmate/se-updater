@@ -18,6 +18,8 @@ mod report;
 mod rollout;
 mod selective_executor;
 mod state;
+#[cfg(test)]
+mod test_db;
 mod util;
 
 use changed_plan::{build_changed_plan, ChangedPlan};

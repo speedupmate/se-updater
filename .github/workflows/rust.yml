@@ -28,6 +28,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    # Real MySQL for the PHP scripts that need no Magento bootstrap (DB probe, recurring
+    # runtime probe, message-queue executor). Tests skip when SE_UPDATER_TEST_DB_HOST is unset.
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: se_updater_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+
+    env:
+      SE_UPDATER_TEST_DB_HOST: 127.0.0.1
+      SE_UPDATER_TEST_DB_PORT: "3306"
+      SE_UPDATER_TEST_DB_NAME: se_updater_test
+      SE_UPDATER_TEST_DB_USER: root
+      SE_UPDATER_TEST_DB_PASSWORD: root
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -51,8 +74,12 @@ jobs:
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
+          extensions: pdo_mysql
           coverage: none
           tools: none
+
+      - name: Lint PHP scripts
+        run: make php-lint
 
       - name: Run tests
         run: cargo test --locked --workspace

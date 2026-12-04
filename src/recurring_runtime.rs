@@ -460,10 +460,9 @@ mod tests {
 
     /// Runtime probe against a real MySQL (skipped without SE_UPDATER_TEST_DB_HOST).
     #[test]
+    #[ignore = "MySQL-backed: run `make test-db`"]
     fn runtime_probe_reports_present_and_missing_tables() {
-        let Some(db) = crate::test_db::test_db() else {
-            return;
-        };
+        let db = crate::test_db::test_db();
         let mut fixture = db.fixture(false);
         fixture.create_table(
             "core_config_data",

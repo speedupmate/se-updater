@@ -1,4 +1,4 @@
-.PHONY: build build-release test check clippy fmt fmt-check php-lint ci clean
+.PHONY: build build-release test test-db check clippy fmt fmt-check php-lint ci clean
 
 # Same commands as .github/workflows/rust.yml; `make ci` reproduces the pipeline locally.
 
@@ -27,8 +27,11 @@ fmt-check:
 php-lint:
 	@for f in php/*.php; do php -l "$$f" >/dev/null || exit 1; done; echo "php -l: all scripts OK"
 
-# MySQL-backed tests run when SE_UPDATER_TEST_DB_HOST (and _PORT, _NAME, _USER, _PASSWORD)
-# point at a database; otherwise they are skipped.
+# The MySQL-backed tests are ignored by `make test` (shown as "ignored"); this runs them
+# against a throwaway MariaDB/MySQL, over the unix socket and over TCP.
+test-db:
+	scripts/test-db.sh
+
 ci: fmt-check clippy php-lint test build-release
 
 clean:

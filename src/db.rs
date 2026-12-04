@@ -239,10 +239,9 @@ mod tests {
     /// DB probe against a real MySQL (skipped without SE_UPDATER_TEST_DB_HOST): the same rows
     /// read with and without driver_options give the same state; a new patch changes it.
     #[test]
+    #[ignore = "MySQL-backed: run `make test-db`"]
     fn db_probe_reads_fixture_schema_with_and_without_driver_options() {
-        let Some(db) = crate::test_db::test_db() else {
-            return;
-        };
+        let db = crate::test_db::test_db();
         let mut fixture = db.fixture(false);
         fixture.create_table(
             "setup_module",

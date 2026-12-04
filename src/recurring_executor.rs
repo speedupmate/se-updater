@@ -10,7 +10,8 @@ const RECURRING_EXECUTOR_PHP: &str = include_str!("../php/recurring_executor.php
 const MESSAGE_QUEUE_EXECUTOR_PHP: &str = include_str!("../php/message_queue_executor.php");
 
 /// Magento-owned handlers the PHP bridge may execute when their predicate cannot prove clean.
-/// This is the only allowlist: the bridge script receives it as JSON.
+/// The bridge receives exactly one allowlist, built by `bridge_allowlist_payload`: these
+/// entries plus handlers whose certified profile has mode `bridge_execute`.
 const BRIDGE_ALLOWLIST: &[(&str, RecurringKind, &str)] = &[
     (
         "Magento_Theme",
@@ -34,17 +35,37 @@ const BRIDGE_ALLOWLIST: &[(&str, RecurringKind, &str)] = &[
     ),
 ];
 
-fn bridge_allowlist_payload() -> Result<String> {
-    let map = BRIDGE_ALLOWLIST
+fn kind_name(kind: RecurringKind) -> &'static str {
+    match kind {
+        RecurringKind::Schema => "schema",
+        RecurringKind::Data => "data",
+    }
+}
+
+/// The single bridge allowlist (class name -> kind): built-in entries plus the given handlers
+/// whose profile (loaded and validated by se-updater, not taken from PHP) is `bridge_execute`.
+fn bridge_allowlist_payload(handlers: &[&RecurringHandler]) -> Result<String> {
+    let mut map = BRIDGE_ALLOWLIST
         .iter()
         .map(|(_, kind, class_name)| {
-            let kind = match kind {
-                RecurringKind::Schema => "schema",
-                RecurringKind::Data => "data",
-            };
-            ((*class_name).to_string(), serde_json::Value::from(kind))
+            (
+                (*class_name).to_string(),
+                serde_json::Value::from(kind_name(*kind)),
+            )
         })
         .collect::<serde_json::Map<_, _>>();
+    for handler in handlers {
+        if handler
+            .profile
+            .as_ref()
+            .is_some_and(|profile| profile.mode == RecurringProfileMode::BridgeExecute)
+        {
+            map.insert(
+                handler.class_name.clone(),
+                serde_json::Value::from(kind_name(handler.kind)),
+            );
+        }
+    }
     Ok(serde_json::to_string(&map)?)
 }
 
@@ -107,7 +128,7 @@ pub fn execute_recurring_handlers(
 
     let payload = serde_json::to_string(&handlers)?;
     let script = executor_script_for_handlers(&handlers);
-    let allowlist = bridge_allowlist_payload()?;
+    let allowlist = bridge_allowlist_payload(&handlers)?;
     let output = crate::php::run(
         root,
         crate::php::PhpRun {
@@ -229,7 +250,7 @@ mod tests {
     #[test]
     fn bridge_allowlist_payload_matches_rust_allowlist() {
         let payload: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&bridge_allowlist_payload().expect("payload")).expect("json");
+            serde_json::from_str(&bridge_allowlist_payload(&[]).expect("payload")).expect("json");
 
         assert_eq!(payload.len(), BRIDGE_ALLOWLIST.len());
         for (_, kind, class_name) in BRIDGE_ALLOWLIST {
@@ -392,5 +413,40 @@ mod tests {
             "updated, not inserted again"
         );
         assert_ne!(first[0]["version"], second[0]["version"]);
+    }
+
+    #[test]
+    fn bridge_execute_profiles_join_the_single_allowlist() {
+        let handler = |class_name: &str, mode: &str| -> RecurringHandler {
+            serde_json::from_value(serde_json::json!({
+                "module": "Vendor_Module",
+                "kind": "data",
+                "class_name": class_name,
+                "path": "x",
+                "action": "requires_native",
+                "predicate": null,
+                "reason": "test",
+                "profile": { "name": "p", "path": "embedded:x.json", "mode": mode }
+            }))
+            .expect("handler")
+        };
+        let bridged = handler("Vendor\\Module\\Setup\\RecurringData", "bridge_execute");
+        let other = handler(
+            "Vendor\\Other\\Setup\\RecurringData",
+            "config_fanout_equals",
+        );
+
+        let payload: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&bridge_allowlist_payload(&[&bridged, &other]).expect("payload"))
+                .expect("json");
+
+        assert_eq!(payload.len(), BRIDGE_ALLOWLIST.len() + 1);
+        assert_eq!(
+            payload
+                .get("Vendor\\Module\\Setup\\RecurringData")
+                .and_then(|v| v.as_str()),
+            Some("data")
+        );
+        assert!(!payload.contains_key("Vendor\\Other\\Setup\\RecurringData"));
     }
 }

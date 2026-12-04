@@ -23,9 +23,9 @@ fmt:
 fmt-check:
 	cargo fmt --all -- --check
 
-# Syntax-check every embedded PHP script.
+# Syntax-check every embedded PHP script, also as the runner assembles it.
 php-lint:
-	@for f in php/*.php; do php -l "$$f" >/dev/null || exit 1; done; echo "php -l: all scripts OK"
+	@scripts/php-lint.sh
 
 # The MySQL-backed tests are ignored by `make test` (shown as "ignored"); this runs them
 # against a throwaway MariaDB/MySQL, over the unix socket and over TCP.

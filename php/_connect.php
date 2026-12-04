@@ -2,11 +2,6 @@
 // Shared prelude for scripts that read Magento's database without a bootstrap (DB probe,
 // recurring runtime probe, recurring planner, message-queue executor). src/php.rs prepends it.
 
-function se_updater_fail(string $message, int $code): void {
-    fwrite(STDERR, $message . PHP_EOL);
-    exit($code);
-}
-
 function se_updater_quote_identifier(string $identifier): string {
     if (!preg_match('/^[A-Za-z0-9_]+$/', $identifier)) {
         se_updater_fail('unsafe table identifier: ' . $identifier, 20);

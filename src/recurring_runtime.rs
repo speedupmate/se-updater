@@ -122,6 +122,8 @@ pub fn planner_contract_hash() -> String {
     hasher.update(RECURRING_RUNTIME_PHP.as_bytes());
     hasher.update(b"\0");
     hasher.update(crate::php::CONNECT_PHP.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crate::php::COMMON_PHP.as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 

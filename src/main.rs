@@ -281,50 +281,19 @@ fn run() -> Result<()> {
             }
         }
         Commands::Status(command) => {
-            let manifest = build_manifest(&root)?;
-            let (state, state_error) = load_state_for_decision(&root);
-            let (db_state, db_error) = probe_db_state_for_decision(&root);
-            let decision = if state_error.is_some() {
-                decision::state_invalid(&manifest, db_state.as_ref(), db_error)
-            } else {
-                decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
-            };
-            let recurring_gate = apply_recurring_gate(&root, &manifest, decision, state.as_ref());
-            let decision = recurring_gate.decision;
+            let gathered = gather_and_decide(&root, &default_upgrade_policy())?;
             if command.json {
-                print_json(&decision, false)?;
+                print_json(&gathered.run_plan.decision, false)?;
             } else {
-                print_decision(&decision);
-                print_state_error(state_error.as_deref());
-                print_recurring_gate(
-                    recurring_gate.plan.as_ref(),
-                    recurring_gate.error.as_deref(),
-                    false,
-                );
+                print_gathered(&gathered, false);
             }
         }
         Commands::Explain(command) => {
-            let manifest = build_manifest(&root)?;
-            let (state, state_error) = load_state_for_decision(&root);
-            let (db_state, db_error) = probe_db_state_for_decision(&root);
-            let decision = if state_error.is_some() {
-                decision::state_invalid(&manifest, db_state.as_ref(), db_error)
-            } else {
-                decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
-            };
-            let recurring_gate = apply_recurring_gate(&root, &manifest, decision, state.as_ref());
-            let decision = recurring_gate.decision;
+            let gathered = gather_and_decide(&root, &default_upgrade_policy())?;
             if command.json {
-                print_json(&decision, false)?;
+                print_json(&gathered.run_plan.decision, false)?;
             } else {
-                print_decision(&decision);
-                print_state_error(state_error.as_deref());
-                print_recurring_gate(
-                    recurring_gate.plan.as_ref(),
-                    recurring_gate.error.as_deref(),
-                    true,
-                );
-                print_changes(&decision);
+                print_gathered(&gathered, true);
             }
         }
         Commands::Upgrade(command) => run_upgrade(
@@ -421,9 +390,125 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Everything gathered and decided before execution. Gathering is read-only: nothing here
+/// changes Magento, `state.json` or the run report.
+struct Gathered {
+    manifest: Manifest,
+    state: Option<State>,
+    state_load_error: Option<String>,
+    db_state: Option<DbState>,
+    changed_plan: Option<ChangedPlan>,
+    recurring_gate: RecurringGateResult,
+    run_plan: plan::RunPlan,
+    metrics: RunMetrics,
+}
+
+/// Gathers inputs in two reads (base inputs, then the recurring gate, which needs the pure
+/// pre-decision) and decides. Shared by `upgrade`, `prime`, `status` and `explain`.
+fn gather_and_decide(root: &Path, policy: &plan::Policy) -> Result<Gathered> {
+    let mut metrics = RunMetrics::default();
+
+    let manifest_start = Instant::now();
+    let manifest = build_manifest(root)?;
+    metrics.manifest_ms = Some(elapsed_ms(manifest_start));
+
+    let state_start = Instant::now();
+    let (state, state_load_error) = load_state_for_decision(root);
+    metrics.state_load_ms = Some(elapsed_ms(state_start));
+
+    let (db_state, db_error) = if policy.force_native {
+        (
+            None,
+            Some("not checked because native execution was forced".to_string()),
+        )
+    } else {
+        let db_start = Instant::now();
+        let result = probe_db_state_for_decision(root);
+        metrics.db_probe_ms = Some(elapsed_ms(db_start));
+        result
+    };
+    let state_invalid = state_load_error.is_some();
+
+    let decision_start = Instant::now();
+    let base_decision = plan::base_decision(
+        policy,
+        &manifest,
+        state.as_ref(),
+        state_invalid,
+        db_state.as_ref(),
+        db_error,
+    );
+    metrics.decision_ms = Some(elapsed_ms(decision_start));
+
+    // First read: the changed plan (reads module files).
+    let changed_plan = if plan::wants_changed_plan(policy, state_invalid, &base_decision) {
+        let selective_plan_start = Instant::now();
+        let plan = build_changed_plan(root, &manifest, state.as_ref());
+        metrics.selective_plan_ms = Some(elapsed_ms(selective_plan_start));
+        Some(plan)
+    } else {
+        None
+    };
+
+    let pre_gate = plan::pre_gate(
+        policy,
+        base_decision,
+        state.as_ref(),
+        db_state.as_ref(),
+        changed_plan.as_ref(),
+    );
+
+    // Second read: the recurring gate (runtime probe, planner).
+    let recurring_gate = if policy.runs_recurring_gate() {
+        let plan_cache_state = if pre_gate.force_replan {
+            None
+        } else {
+            state.as_ref()
+        };
+        apply_recurring_gate(root, &manifest, pre_gate.decision, plan_cache_state)
+    } else {
+        RecurringGateResult::skipped(pre_gate.decision)
+    };
+    metrics.recurring_plan_ms = recurring_gate.plan_ms;
+    metrics.recurring_runtime_ms = recurring_gate.runtime_ms;
+
+    let run_plan = plan::decide(
+        policy,
+        recurring_gate.decision.clone(),
+        state.as_ref(),
+        db_state.as_ref(),
+        changed_plan.as_ref(),
+        plan::GateView {
+            plan: recurring_gate.plan.as_ref(),
+            error: recurring_gate.error.as_deref(),
+        },
+    );
+
+    Ok(Gathered {
+        manifest,
+        state,
+        state_load_error,
+        db_state,
+        changed_plan,
+        recurring_gate,
+        run_plan,
+        metrics,
+    })
+}
+
+/// Policy for `status` and `explain`: what a plain `upgrade` would decide.
+fn default_upgrade_policy() -> plan::Policy {
+    plan::Policy {
+        allow_selective: true,
+        monitor: false,
+        force_native: false,
+        has_extra_args: false,
+        keep_generated: false,
+    }
+}
+
 fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     let total_start = Instant::now();
-    let mut metrics = RunMetrics::default();
 
     let lock_start = Instant::now();
     // A dry run only reads, so it never waits: when another run holds the lock it still
@@ -437,37 +522,13 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             |path| eprintln!("se-updater: waiting for lock {}", normalize_path(path)),
         )?)
     };
-    metrics.lock_wait_ms = Some(elapsed_ms(lock_start));
+    let lock_wait_ms = elapsed_ms(lock_start);
     if setup_lock.is_none() {
         eprintln!(
             "se-updater: another se-updater run is in progress ({}); dry-run decision computed without the lock and not recorded",
             normalize_path(&lock::lock_path(&root))
         );
     }
-    let lock_path = setup_lock.as_ref().map(|lock| normalize_path(lock.path()));
-
-    let manifest_start = Instant::now();
-    let manifest = build_manifest(&root)?;
-    metrics.manifest_ms = Some(elapsed_ms(manifest_start));
-
-    let state_start = Instant::now();
-    let (state, state_load_error) = match load_state(&root) {
-        Ok(state) => (state, None),
-        Err(error) => (None, Some(error.to_string())),
-    };
-    metrics.state_load_ms = Some(elapsed_ms(state_start));
-
-    let (db_state, db_error) = if config.force_native {
-        (
-            None,
-            Some("not checked because native execution was forced".to_string()),
-        )
-    } else {
-        let db_start = Instant::now();
-        let result = probe_db_state_for_decision(&root);
-        metrics.db_probe_ms = Some(elapsed_ms(db_start));
-        result
-    };
 
     let native_upgrade = NativeUpgrade {
         keep_generated: config.keep_generated,
@@ -481,67 +542,10 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         has_extra_args: native_upgrade.has_extra_args(),
         keep_generated: config.keep_generated,
     };
-    let state_invalid = state_load_error.is_some();
 
-    let decision_start = Instant::now();
-    let base_decision = plan::base_decision(
-        &policy,
-        &manifest,
-        state.as_ref(),
-        state_invalid,
-        db_state.as_ref(),
-        db_error,
-    );
-    metrics.decision_ms = Some(elapsed_ms(decision_start));
+    let mut gathered = gather_and_decide(&root, &policy)?;
+    gathered.metrics.lock_wait_ms = Some(lock_wait_ms);
 
-    // Gather, first read: the changed plan (reads module files).
-    let changed_plan = if plan::wants_changed_plan(&policy, state_invalid, &base_decision) {
-        let selective_plan_start = Instant::now();
-        let plan = build_changed_plan(&root, &manifest, state.as_ref());
-        metrics.selective_plan_ms = Some(elapsed_ms(selective_plan_start));
-        Some(plan)
-    } else {
-        None
-    };
-
-    // Pure pre-decision: the recurring gate needs to know whether an explained skip is on.
-    let pre_gate = plan::pre_gate(
-        &policy,
-        base_decision,
-        state.as_ref(),
-        db_state.as_ref(),
-        changed_plan.as_ref(),
-    );
-
-    // Gather, second read: the recurring gate (planner, runtime probe).
-    let recurring_gate = if policy.runs_recurring_gate() {
-        let plan_cache_state = if pre_gate.force_replan {
-            None
-        } else {
-            state.as_ref()
-        };
-        apply_recurring_gate(&root, &manifest, pre_gate.decision, plan_cache_state)
-    } else {
-        RecurringGateResult::skipped(pre_gate.decision)
-    };
-    metrics.recurring_plan_ms = recurring_gate.plan_ms;
-    metrics.recurring_runtime_ms = recurring_gate.runtime_ms;
-
-    // Pure decide.
-    let run_plan = plan::decide(
-        &policy,
-        recurring_gate.decision.clone(),
-        state.as_ref(),
-        db_state.as_ref(),
-        changed_plan.as_ref(),
-        plan::GateView {
-            plan: recurring_gate.plan.as_ref(),
-            error: recurring_gate.error.as_deref(),
-        },
-    );
-    let decision = run_plan.decision.clone();
-
-    let native_command = native_upgrade.command_preview();
     let mut report = RunReport::new(
         config.operation,
         config.dry_run,
@@ -549,49 +553,37 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         config.force_native,
         config.keep_generated,
         config.allow_selective,
-        lock_path,
-        native_command,
-        decision.clone(),
-        metrics,
+        setup_lock.as_ref().map(|lock| normalize_path(lock.path())),
+        native_upgrade.command_preview(),
+        gathered.run_plan.decision.clone(),
+        gathered.metrics.clone(),
     );
-    report.state_load_error = state_load_error;
-    report.recurring_plan = recurring_gate.plan.clone();
-    report.recurring_runtime_state = recurring_gate.runtime_state.clone();
-    report.changed_plan = changed_plan.clone();
-    report.recurring_plan_source = recurring_gate.plan_source.clone();
-    report.recurring_plan_error = recurring_gate.error.clone();
-    if let Some(error) = &recurring_gate.error {
-        report.state_capture_error = Some(format!("recurring plan failed: {error}"));
-    }
-    report.outcome.planned = run_plan.planned;
-    report.outcome.fallbacks = run_plan.fallbacks.clone();
-    // Schema 4 fields, kept for existing readers.
-    for fallback in &run_plan.fallbacks {
-        if fallback.stage == FallbackStage::CachedOutputMissing {
-            match run_plan.planned {
-                PlannedPath::Selective => {
-                    report.selective_executor_error = Some(fallback.error.clone())
-                }
-                _ => report.state_capture_error = Some(fallback.error.clone()),
-            }
+    report.state_load_error = gathered.state_load_error.clone();
+    report.recurring_plan = gathered.recurring_gate.plan.clone();
+    report.recurring_runtime_state = gathered.recurring_gate.runtime_state.clone();
+    report.changed_plan = gathered.changed_plan.clone();
+    report.recurring_plan_source = gathered.recurring_gate.plan_source.clone();
+    report.recurring_plan_error = gathered.recurring_gate.error.clone();
+    report.outcome.planned = gathered.run_plan.planned;
+    report.outcome.fallbacks = gathered.run_plan.fallbacks.clone();
+    if gathered.run_plan.planned == PlannedPath::Selective {
+        // Schema 4 field, kept for existing readers.
+        if let Some(fallback) = gathered
+            .run_plan
+            .fallbacks
+            .iter()
+            .find(|fallback| fallback.stage == FallbackStage::CachedOutputMissing)
+        {
+            report.selective_executor_error = Some(fallback.error.clone());
         }
     }
 
     if config.explain || config.dry_run {
-        print_decision(&decision);
-        print_recurring_gate(
-            report.recurring_plan.as_ref(),
-            report.recurring_plan_error.as_deref(),
-            config.explain,
-        );
-        print_changes(&decision);
-        if let Some(plan) = &report.changed_plan {
-            print_changed_plan(plan);
-        }
+        print_gathered(&gathered, config.explain || config.dry_run);
     }
 
     if config.dry_run {
-        let message = match &run_plan.execute {
+        let message = match &gathered.run_plan.execute {
             plan::Execute::Selective { modules } => format!(
                 "se-updater: dry-run would execute selective metadata-only setup path for module(s): {}",
                 modules.join(", ")
@@ -615,30 +607,60 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         return Ok(());
     }
 
-    let cached_output = state
+    match try_fast_path(&root, &config, &gathered, &mut report, total_start) {
+        FastPath::Completed => Ok(()),
+        // The single native edge: planned native, or a fast path that fell back.
+        FastPath::FallBack => run_native_path(
+            &root,
+            &native_upgrade,
+            gathered.state.as_ref(),
+            &mut report,
+            total_start,
+        ),
+    }
+}
+
+enum FastPath {
+    Completed,
+    FallBack,
+}
+
+/// Runs a planned skip or selective path. Any failure before the point of no return records a
+/// fallback and returns `FallBack`; the caller then runs native.
+fn try_fast_path(
+    root: &Path,
+    config: &RunConfig,
+    gathered: &Gathered,
+    report: &mut RunReport,
+    total_start: Instant,
+) -> FastPath {
+    let Some(cached_output) = gathered
+        .state
         .as_ref()
         .and_then(|state| state.native_output_for(config.keep_generated))
-        .cloned();
+    else {
+        // decide() only plans a fast path with cached output; anything else is native.
+        return FastPath::FallBack;
+    };
 
-    match (&run_plan.execute, cached_output) {
-        (plan::Execute::Selective { .. }, Some(cached_output)) => {
-            let plan = report
-                .changed_plan
-                .clone()
-                .expect("decide only plans selective with a changed plan");
+    match &gathered.run_plan.execute {
+        plan::Execute::Native => FastPath::FallBack,
+        plan::Execute::Selective { .. } => {
+            let Some(plan) = gathered.changed_plan.as_ref() else {
+                return FastPath::FallBack;
+            };
             let selective_execute_start = Instant::now();
-            let selective_result = run_selective_metadata_path(
-                &root,
-                &manifest,
-                &config,
-                &cached_output,
-                state.as_ref(),
-                &plan,
-                &mut report,
+            match run_selective_metadata_path(
+                root,
+                &gathered.manifest,
+                config,
+                cached_output,
+                gathered.state.as_ref(),
+                plan,
+                report,
                 total_start,
-            );
-            match selective_result {
-                Ok(()) => return Ok(()),
+            ) {
+                Ok(()) => FastPath::Completed,
                 Err(error) => {
                     report.metrics.selective_execute_ms = Some(elapsed_ms(selective_execute_start));
                     report.selective_executor_error = Some(format!(
@@ -647,94 +669,94 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                     report
                         .outcome
                         .fallback(FallbackStage::SelectiveExecutor, error.to_string());
+                    FastPath::FallBack
                 }
             }
         }
-        (plan::Execute::Skip { execute_recurring }, Some(cached_output)) => {
-            let mut recurring_failed = false;
+        plan::Execute::Skip { execute_recurring } => {
             if *execute_recurring {
-                let plan = report
-                    .recurring_plan
-                    .clone()
-                    .expect("decide only plans recurring execution with a recurring plan");
+                let Some(plan) = gathered.recurring_gate.plan.as_ref() else {
+                    return FastPath::FallBack;
+                };
                 let recurring_execute_start = Instant::now();
-                let result = execute_recurring_handlers(&root, &plan);
+                let result = execute_recurring_handlers(root, plan);
                 report.metrics.recurring_execute_ms = Some(elapsed_ms(recurring_execute_start));
                 match result {
                     Ok(result) => report.recurring_executor_result = Some(result),
                     Err(error) => {
                         // Some handlers may have run; native Magento is the fail-closed
                         // completion path for partial bridge failures.
-                        recurring_failed = true;
                         report.recurring_executor_error = Some(format!(
                             "recurring executor failed; executing native setup:upgrade: {error}"
                         ));
-                        report.state_capture_error = report.recurring_executor_error.clone();
                         report
                             .outcome
                             .fallback(FallbackStage::RecurringExecutor, error.to_string());
+                        return FastPath::FallBack;
                     }
                 }
             }
-            if !recurring_failed {
-                let side_effect_start = Instant::now();
-                match run_skip_side_effects(&root, config.keep_generated) {
-                    Ok(cleanup_output) => {
-                        // Point of no return: the skip's side effects are done.
-                        report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
-                        report.skip_side_effect_strategy = cleanup_output.cache_strategy.clone();
-                        if let (Some(current_db_state), Some(recurring_plan), Some(runtime_state)) = (
-                            db_state.clone(),
-                            report.recurring_plan.clone(),
-                            report.recurring_runtime_state.clone(),
-                        ) {
-                            let (lock_baseline, config_baseline) =
-                                capture_baselines(&root, &manifest);
-                            record_state(
-                                &root,
-                                &mut report,
-                                State::new_after_skip(
-                                    manifest.clone(),
-                                    Some(current_db_state),
-                                    recurring_plan,
-                                    runtime_state,
-                                    state.as_ref(),
-                                )
-                                .with_baselines(lock_baseline, config_baseline),
-                            );
-                        }
-                        report.outcome.kind = OutcomeKind::Skipped;
-                        finish_report(&root, &mut report, total_start);
-                        if config.keep_generated {
-                            replay_native_output(&cached_output, config.color);
-                        } else {
-                            replay_native_output_with_cleanup(
-                                &cached_output,
-                                &cleanup_output.messages,
-                                config.color,
-                            );
-                        }
-                        return Ok(());
-                    }
-                    Err(error) => {
-                        report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
-                        report.state_capture_error = Some(format!(
-                            "skip side effects failed; executing native setup:upgrade: {error}"
-                        ));
-                        report
-                            .outcome
-                            .fallback(FallbackStage::SkipSideEffects, error.to_string());
-                    }
-                }
-            }
-        }
-        // Native, or a fast path whose cached output is missing (decide recorded the fallback).
-        _ => {}
-    }
 
+            let side_effect_start = Instant::now();
+            let cleanup_output = match run_skip_side_effects(root, config.keep_generated) {
+                Ok(cleanup_output) => cleanup_output,
+                Err(error) => {
+                    report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+                    report
+                        .outcome
+                        .fallback(FallbackStage::SkipSideEffects, error.to_string());
+                    return FastPath::FallBack;
+                }
+            };
+            // Point of no return: the skip's side effects are done.
+            report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
+            report.skip_side_effect_strategy = cleanup_output.cache_strategy.clone();
+            if let (Some(current_db_state), Some(recurring_plan), Some(runtime_state)) = (
+                gathered.db_state.clone(),
+                gathered.recurring_gate.plan.clone(),
+                gathered.recurring_gate.runtime_state.clone(),
+            ) {
+                let (lock_baseline, config_baseline) = capture_baselines(root, &gathered.manifest);
+                record_state(
+                    root,
+                    report,
+                    State::new_after_skip(
+                        gathered.manifest.clone(),
+                        Some(current_db_state),
+                        recurring_plan,
+                        runtime_state,
+                        gathered.state.as_ref(),
+                    )
+                    .with_baselines(lock_baseline, config_baseline),
+                );
+            }
+            report.outcome.kind = OutcomeKind::Skipped;
+            finish_report(root, report, total_start);
+            if config.keep_generated {
+                replay_native_output(cached_output, config.color);
+            } else {
+                replay_native_output_with_cleanup(
+                    cached_output,
+                    &cleanup_output.messages,
+                    config.color,
+                );
+            }
+            FastPath::Completed
+        }
+    }
+}
+
+/// Runs native `setup:upgrade` and records the trusted state after success.
+fn run_native_path(
+    root: &Path,
+    native_upgrade: &NativeUpgrade,
+    previous_state: Option<&State>,
+    report: &mut RunReport,
+    total_start: Instant,
+) -> Result<()> {
     report.native_executed = true;
     let native_start = Instant::now();
-    let native_result = run_native_upgrade(&root, &native_upgrade);
+    let native_result = run_native_upgrade(root, native_upgrade);
     report.metrics.native_ms = Some(elapsed_ms(native_start));
 
     let native_output = match native_result {
@@ -745,7 +767,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             }
             report.native_error = Some(error.to_string());
             report.outcome.kind = OutcomeKind::NativeFailed;
-            finish_report(&root, &mut report, total_start);
+            finish_report(root, report, total_start);
             return Err(error);
         }
     };
@@ -754,11 +776,11 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
 
     // Point of no return: native succeeded. Everything below is bookkeeping.
     let post_manifest_start = Instant::now();
-    let successful_manifest = match build_manifest(&root) {
+    let successful_manifest = match build_manifest(root) {
         Ok(manifest) => Some(manifest),
         Err(error) => {
             warn(
-                &mut report,
+                report,
                 format!("native setup:upgrade succeeded, but se-updater could not rebuild the manifest, so state.json is not updated: {error}"),
             );
             None
@@ -767,36 +789,55 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     report.metrics.post_native_manifest_ms = Some(elapsed_ms(post_manifest_start));
 
     let post_db_start = Instant::now();
-    let successful_db_state = match db::read_db_state(&root) {
+    let successful_db_state = match db::read_db_state(root) {
         Ok(db_state) => Some(db_state),
         Err(error) => {
             let message = format!(
                 "native setup:upgrade succeeded, but se-updater could not capture DB state: {error}"
             );
             report.state_capture_error = Some(message.clone());
-            warn(&mut report, message);
+            warn(report, message);
             None
         }
     };
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
     if let Some(successful_manifest) = successful_manifest {
-        let (lock_baseline, config_baseline) = capture_baselines(&root, &successful_manifest);
+        let (lock_baseline, config_baseline) = capture_baselines(root, &successful_manifest);
         record_state(
-            &root,
-            &mut report,
+            root,
+            report,
             State::new_with_native_output(
                 successful_manifest,
                 successful_db_state,
                 native_output,
-                state.as_ref(),
+                previous_state,
             )
             .with_baselines(lock_baseline, config_baseline),
         );
     }
 
-    finish_report(&root, &mut report, total_start);
+    finish_report(root, report, total_start);
     Ok(())
+}
+
+/// Decision, state error, recurring gate and changes, as `status`, `explain` and
+/// `upgrade --explain` print them.
+fn print_gathered(gathered: &Gathered, explain: bool) {
+    let decision = &gathered.run_plan.decision;
+    print_decision(decision);
+    print_state_error(gathered.state_load_error.as_deref());
+    print_recurring_gate(
+        gathered.recurring_gate.plan.as_ref(),
+        gathered.recurring_gate.error.as_deref(),
+        explain,
+    );
+    if explain {
+        print_changes(decision);
+        if let Some(plan) = &gathered.changed_plan {
+            print_changed_plan(plan);
+        }
+    }
 }
 
 /// Baselines recorded with every successful state. A failure to read them only means a later
@@ -830,7 +871,7 @@ fn run_selective_metadata_path(
     report.metrics.selective_execute_ms = Some(elapsed_ms(selective_execute_start));
     report.selective_executor_result = Some(execution.result.clone());
 
-    let recurring_gate = build_recurring_execution_plan(root, manifest)?;
+    let recurring_gate = read_recurring(root, manifest, None, "selective_executor");
     report.metrics.recurring_runtime_ms = recurring_gate.runtime_ms;
     report.metrics.recurring_plan_ms = recurring_gate.plan_ms;
     report.recurring_runtime_state = recurring_gate.runtime_state.clone();
@@ -934,38 +975,63 @@ fn run_selective_metadata_path(
     Ok(())
 }
 
-fn build_recurring_execution_plan(
-    root: &Path,
-    manifest: &Manifest,
-) -> Result<RecurringExecutionPlan> {
-    let profile_payload = recurring_profile_payload(root)?;
-    let profile_hash = profile_payload_hash(profile_payload.as_deref());
-
-    let runtime_start = Instant::now();
-    let key_inputs = RuntimeKeyInputs::collect(root, manifest, profile_hash)?;
-    let runtime_state = read_recurring_runtime_state(root, &key_inputs)?;
-    let runtime_ms = Some(elapsed_ms(runtime_start));
-
-    let plan_start = Instant::now();
-    let plan = build_recurring_plan_with_profile_payload(root, profile_payload.as_deref())?;
-    Ok(RecurringExecutionPlan {
-        plan: Some(plan),
-        runtime_state: Some(runtime_state),
-        error: None,
-        plan_ms: Some(elapsed_ms(plan_start)),
-        runtime_ms,
-        plan_source: Some("selective_executor".to_string()),
-    })
-}
-
-#[derive(Debug)]
-struct RecurringExecutionPlan {
+/// Recurring plan, runtime state and timings. Shared by the recurring gate and the selective
+/// executor; a failure is recorded in `error`, never returned.
+#[derive(Debug, Default)]
+struct RecurringRead {
     plan: Option<RecurringPlan>,
     runtime_state: Option<RecurringRuntimeState>,
     error: Option<String>,
     plan_ms: Option<u128>,
     runtime_ms: Option<u128>,
     plan_source: Option<String>,
+}
+
+/// Reads the recurring runtime state and builds the recurring plan, reusing the plan cached in
+/// `cache_state` when its runtime key still matches.
+fn read_recurring(
+    root: &Path,
+    manifest: &Manifest,
+    cache_state: Option<&State>,
+    fresh_source: &str,
+) -> RecurringRead {
+    let mut read = RecurringRead::default();
+    let profile_payload = match recurring_profile_payload(root) {
+        Ok(payload) => payload,
+        Err(error) => {
+            read.error = Some(error.to_string());
+            return read;
+        }
+    };
+    let profile_hash = profile_payload_hash(profile_payload.as_deref());
+
+    let runtime_start = Instant::now();
+    let runtime_state = RuntimeKeyInputs::collect(root, manifest, profile_hash)
+        .and_then(|key_inputs| read_recurring_runtime_state(root, &key_inputs));
+    read.runtime_ms = Some(elapsed_ms(runtime_start));
+    let runtime_state = match runtime_state {
+        Ok(runtime_state) => runtime_state,
+        Err(error) => {
+            read.error = Some(error.to_string());
+            return read;
+        }
+    };
+
+    if let Some(plan) = cached_recurring_plan(cache_state, &runtime_state) {
+        read.plan = Some(plan);
+        read.plan_ms = Some(0);
+        read.plan_source = Some("cached_runtime_match".to_string());
+    } else {
+        let plan_start = Instant::now();
+        match build_recurring_plan_with_profile_payload(root, profile_payload.as_deref()) {
+            Ok(plan) => read.plan = Some(plan),
+            Err(error) => read.error = Some(error.to_string()),
+        }
+        read.plan_ms = Some(elapsed_ms(plan_start));
+        read.plan_source = Some(fresh_source.to_string());
+    }
+    read.runtime_state = Some(runtime_state);
+    read
 }
 
 #[derive(Debug)]
@@ -981,18 +1047,24 @@ struct RecurringGateResult {
 
 impl RecurringGateResult {
     fn skipped(decision: Decision) -> Self {
+        Self::from_read(decision, RecurringRead::default())
+    }
+
+    fn from_read(decision: Decision, read: RecurringRead) -> Self {
         Self {
             decision,
-            plan: None,
-            runtime_state: None,
-            error: None,
-            plan_ms: None,
-            runtime_ms: None,
-            plan_source: None,
+            plan: read.plan,
+            runtime_state: read.runtime_state,
+            error: read.error,
+            plan_ms: read.plan_ms,
+            runtime_ms: read.runtime_ms,
+            plan_source: read.plan_source,
         }
     }
 }
 
+/// A skip must pass the recurring gate: every recurring handler is proven clean or
+/// bridge-executable. Any failure to read or plan turns the skip into native.
 fn apply_recurring_gate(
     root: &Path,
     manifest: &Manifest,
@@ -1002,91 +1074,12 @@ fn apply_recurring_gate(
     if decision.action != DecisionAction::Skip {
         return RecurringGateResult::skipped(decision);
     }
-
-    let profile_payload = match recurring_profile_payload(root) {
-        Ok(payload) => payload,
-        Err(error) => {
-            return RecurringGateResult {
-                decision: decision::recurring_setup_required(decision),
-                plan: None,
-                runtime_state: None,
-                error: Some(error.to_string()),
-                plan_ms: None,
-                runtime_ms: None,
-                plan_source: None,
-            };
-        }
+    let read = read_recurring(root, manifest, state, "planner");
+    let decision = match (&read.error, &read.plan) {
+        (None, Some(plan)) => recurring_decision_for_plan(decision, plan),
+        _ => decision::recurring_setup_required(decision),
     };
-    let profile_hash = profile_payload_hash(profile_payload.as_deref());
-
-    let runtime_start = Instant::now();
-    let key_inputs = match RuntimeKeyInputs::collect(root, manifest, profile_hash) {
-        Ok(key_inputs) => key_inputs,
-        Err(error) => {
-            return RecurringGateResult {
-                decision: decision::recurring_setup_required(decision),
-                plan: None,
-                runtime_state: None,
-                error: Some(error.to_string()),
-                plan_ms: None,
-                runtime_ms: Some(elapsed_ms(runtime_start)),
-                plan_source: None,
-            };
-        }
-    };
-    let runtime_state = match read_recurring_runtime_state(root, &key_inputs) {
-        Ok(runtime_state) => runtime_state,
-        Err(error) => {
-            return RecurringGateResult {
-                decision: decision::recurring_setup_required(decision),
-                plan: None,
-                runtime_state: None,
-                error: Some(error.to_string()),
-                plan_ms: None,
-                runtime_ms: Some(elapsed_ms(runtime_start)),
-                plan_source: None,
-            };
-        }
-    };
-    let runtime_ms = Some(elapsed_ms(runtime_start));
-
-    if let Some(plan) = cached_recurring_plan(state, &runtime_state) {
-        let decision = recurring_decision_for_plan(decision, &plan);
-        return RecurringGateResult {
-            decision,
-            plan: Some(plan),
-            runtime_state: Some(runtime_state),
-            error: None,
-            plan_ms: Some(0),
-            runtime_ms,
-            plan_source: Some("cached_runtime_match".to_string()),
-        };
-    }
-
-    let plan_start = Instant::now();
-    match build_recurring_plan_with_profile_payload(root, profile_payload.as_deref()) {
-        Ok(plan) => {
-            let decision = recurring_decision_for_plan(decision, &plan);
-            RecurringGateResult {
-                decision,
-                plan: Some(plan),
-                runtime_state: Some(runtime_state),
-                error: None,
-                plan_ms: Some(elapsed_ms(plan_start)),
-                runtime_ms,
-                plan_source: Some("planner".to_string()),
-            }
-        }
-        Err(error) => RecurringGateResult {
-            decision: decision::recurring_setup_required(decision),
-            plan: None,
-            runtime_state: Some(runtime_state),
-            error: Some(error.to_string()),
-            plan_ms: Some(elapsed_ms(plan_start)),
-            runtime_ms,
-            plan_source: Some("planner".to_string()),
-        },
-    }
+    RecurringGateResult::from_read(decision, read)
 }
 
 fn cached_recurring_plan(
@@ -2237,6 +2230,168 @@ mod tests {
         assert!(!report.state_updated);
         assert_eq!(report.outcome.warnings.len(), 1);
         assert!(report.metrics.state_write_ms.is_some());
+    }
+
+    /// Runs the executor exactly as run_upgrade does (fast path, then the single native edge)
+    /// for a forced plan, against a temp root whose fast paths cannot succeed.
+    fn execute_forced_plan(execute: plan::Execute, planned: PlannedPath) -> (RunReport, usize) {
+        let fixture = SelectiveFixture::new();
+        let root = fixture._temp.path().canonicalize().expect("canonical root");
+        write(
+            &root,
+            "app/etc/config.php",
+            "<?php return ['modules' => []];\n",
+        );
+        write(&root, "app/etc/env.php", "<?php return [];\n");
+        write(&root, "composer.lock", "{}\n");
+        write(
+            &root,
+            "bin/magento",
+            "<?php file_put_contents(__DIR__ . '/../native-runs', 'x', FILE_APPEND); exit(0);\n",
+        );
+        let config = fixture.config();
+        let gathered = Gathered {
+            manifest: manifest(),
+            state: Some(fixture.state.clone()),
+            state_load_error: None,
+            db_state: Some(fixture.db.clone()),
+            changed_plan: Some(fixture.plan.clone()),
+            recurring_gate: RecurringGateResult::from_read(
+                fixture.decision.clone(),
+                RecurringRead {
+                    plan: Some(recurring_plan(
+                        "Magento_Indexer",
+                        RecurringAction::RequiresNative,
+                    )),
+                    ..Default::default()
+                },
+            ),
+            run_plan: plan::RunPlan {
+                decision: fixture.decision.clone(),
+                planned,
+                execute,
+                fallbacks: Vec::new(),
+            },
+            metrics: RunMetrics::default(),
+        };
+        let mut report = RunReport::new(
+            Operation::Upgrade,
+            false,
+            false,
+            false,
+            true,
+            true,
+            None,
+            Vec::new(),
+            fixture.decision.clone(),
+            RunMetrics::default(),
+        );
+        report.outcome.planned = planned;
+        let start = Instant::now();
+        match try_fast_path(&root, &config, &gathered, &mut report, start) {
+            FastPath::Completed => {}
+            FastPath::FallBack => run_native_path(
+                &root,
+                &NativeUpgrade {
+                    keep_generated: true,
+                    color: false,
+                    extra_args: Vec::new(),
+                },
+                gathered.state.as_ref(),
+                &mut report,
+                start,
+            )
+            .expect("native run"),
+        }
+        let runs = std::fs::read_to_string(root.join("native-runs"))
+            .map(|runs| runs.len())
+            .unwrap_or(0);
+        (report, runs)
+    }
+
+    fn assert_single_fallback(report: &RunReport, runs: usize, stage: FallbackStage) {
+        assert_eq!(runs, 1, "exactly one native run");
+        assert_eq!(report.outcome.kind, OutcomeKind::Native);
+        assert_eq!(
+            report
+                .outcome
+                .fallbacks
+                .iter()
+                .map(|f| f.stage)
+                .collect::<Vec<_>>(),
+            vec![stage]
+        );
+        assert!(report.native_executed);
+        assert!(
+            report.state_capture_error.is_none()
+                || report
+                    .state_capture_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("could not capture DB state")),
+            "state_capture_error is only for state capture: {:?}",
+            report.state_capture_error
+        );
+    }
+
+    #[test]
+    fn selective_failure_falls_back_to_one_native_run() {
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let (report, runs) = execute_forced_plan(
+            plan::Execute::Selective {
+                modules: vec!["Acme_Foo".to_string()],
+            },
+            PlannedPath::Selective,
+        );
+        assert_eq!(report.outcome.planned, PlannedPath::Selective);
+        assert_single_fallback(&report, runs, FallbackStage::SelectiveExecutor);
+    }
+
+    #[test]
+    fn recurring_executor_failure_falls_back_to_one_native_run() {
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let (report, runs) = execute_forced_plan(
+            plan::Execute::Skip {
+                execute_recurring: true,
+            },
+            PlannedPath::Skip,
+        );
+        assert_eq!(report.outcome.planned, PlannedPath::Skip);
+        assert!(report.recurring_executor_error.is_some());
+        assert_single_fallback(&report, runs, FallbackStage::RecurringExecutor);
+    }
+
+    #[test]
+    fn skip_side_effect_failure_falls_back_to_one_native_run() {
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let (report, runs) = execute_forced_plan(
+            plan::Execute::Skip {
+                execute_recurring: false,
+            },
+            PlannedPath::Skip,
+        );
+        assert_eq!(report.outcome.planned, PlannedPath::Skip);
+        assert_single_fallback(&report, runs, FallbackStage::SkipSideEffects);
     }
 
     #[test]

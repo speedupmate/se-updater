@@ -225,6 +225,8 @@ The PHP that se-updater runs (DB probe, recurring planner and runtime probe, bri
 
 Each archive holds `se-updater`, `LICENSE` and `README.md`, with a `.sha256` next to it and an aggregate `sha256sums.txt` on the release.
 
+Every action in the workflows is pinned by commit SHA (with the version in a comment); Dependabot (`.github/dependabot.yml`) proposes updates. To bump one by hand, resolve the tag with `git ls-remote --tags https://github.com/<owner>/<action>.git` and use the peeled (`^{}`) commit.
+
 ## Initial Prime
 
 Run native Magento once through `se-updater` to create trusted state and cache the native output shape for the mode you will deploy.

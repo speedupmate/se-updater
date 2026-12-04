@@ -39,11 +39,6 @@ if (!is_array($allowed)) {
     se_updater_fail('bridge allowlist payload must decode to an object', 14);
 }
 
-function se_updater_profile_bridge_allowed(array $handler): bool {
-    $profile = $handler['profile'] ?? null;
-    return is_array($profile) && ($profile['mode'] ?? '') === 'bridge_execute';
-}
-
 try {
     // As bin/magento does: a PHP warning or notice in a handler aborts the run (and se-updater
     // falls back to native) instead of passing silently.
@@ -71,7 +66,9 @@ try {
         $className = (string)($handler['class_name'] ?? '');
         $module = (string)($handler['module'] ?? '');
         $kind = se_updater_kind($handler);
-        if ((!isset($allowed[$className]) || $allowed[$className] !== $kind) && !se_updater_profile_bridge_allowed($handler)) {
+        // The allowlist from se-updater is the only authority; profile data in the handler
+        // payload is ignored.
+        if (!isset($allowed[$className]) || $allowed[$className] !== $kind) {
             se_updater_fail('recurring handler is not allowlisted for bridge execution: ' . $className . ' ' . $kind, 20);
         }
         if (!class_exists($className)) {

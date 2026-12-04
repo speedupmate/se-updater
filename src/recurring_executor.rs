@@ -371,10 +371,9 @@ mod tests {
     /// Message-queue executor against a real MySQL (skipped without SE_UPDATER_TEST_DB_HOST):
     /// inserts the poison-pill version, then updates it.
     #[test]
+    #[ignore = "MySQL-backed: run `make test-db`"]
     fn message_queue_executor_writes_poison_pill_version() {
-        let Some(db) = crate::test_db::test_db() else {
-            return;
-        };
+        let db = crate::test_db::test_db();
         let mut fixture = db.fixture(false);
         fixture.create_table("queue_poison_pill", "version VARCHAR(255) NOT NULL");
         let handler: RecurringHandler = serde_json::from_value(serde_json::json!({

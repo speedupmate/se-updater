@@ -1,10 +1,11 @@
 //! MySQL fixtures for tests of the PHP scripts that need no Magento bootstrap (DB probe,
-//! recurring runtime probe, message-queue executor).
+//! recurring runtime probe, message-queue executor, config import check).
 //!
-//! The tests run only when `SE_UPDATER_TEST_DB_HOST` is set (CI provides a MySQL service);
-//! otherwise they print a skip line and pass. `HOST` may be a unix socket path. Also read:
-//! `SE_UPDATER_TEST_DB_PORT`, `_NAME` (default `se_updater_test`), `_USER` (default `root`),
-//! `_PASSWORD`. Every fixture uses its own table prefix and drops its tables on drop.
+//! Those tests are `#[ignore]`d, so a plain `cargo test` lists them as ignored instead of
+//! passing them without a database. `make test-db` (and CI) run them with `--include-ignored`
+//! against a throwaway server, setting `SE_UPDATER_TEST_DB_HOST` (host or unix socket path),
+//! `_PORT`, `_NAME` (default `se_updater_test`), `_USER` (default `root`) and `_PASSWORD`.
+//! Every fixture uses its own table prefix and drops its tables on drop.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -17,19 +18,20 @@ pub struct TestDb {
     password: String,
 }
 
-pub fn test_db() -> Option<TestDb> {
+/// Connection settings for the test database. Panics when `SE_UPDATER_TEST_DB_HOST` is unset:
+/// the DB-backed tests only run on purpose (`make test-db`, CI) and must not pass silently.
+pub fn test_db() -> TestDb {
     let var = |name: &str| std::env::var(format!("SE_UPDATER_TEST_DB_{name}")).ok();
-    let Some(host) = var("HOST").filter(|host| !host.is_empty()) else {
-        eprintln!("skipping: SE_UPDATER_TEST_DB_HOST is not set");
-        return None;
-    };
-    Some(TestDb {
+    let host = var("HOST")
+        .filter(|host| !host.is_empty())
+        .expect("SE_UPDATER_TEST_DB_HOST is not set: run MySQL-backed tests with `make test-db`");
+    TestDb {
         host,
         port: var("PORT").unwrap_or_default(),
         name: var("NAME").unwrap_or_else(|| "se_updater_test".to_string()),
         user: var("USER").unwrap_or_else(|| "root".to_string()),
         password: var("PASSWORD").unwrap_or_default(),
-    })
+    }
 }
 
 /// A temp Magento root whose `app/etc/env.php` points at the test database with a unique

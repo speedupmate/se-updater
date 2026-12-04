@@ -81,8 +81,8 @@ jobs:
       - name: Lint PHP scripts
         run: make php-lint
 
-      - name: Run tests
-        run: cargo test --locked --workspace
+      - name: Run tests (including the MySQL-backed ones)
+        run: cargo test --locked --workspace -- --include-ignored
 
       - name: Build release binary
         run: cargo build --locked --workspace --release

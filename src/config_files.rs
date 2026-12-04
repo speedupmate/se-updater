@@ -568,10 +568,9 @@ mod tests {
 
     /// Against a real MySQL (skipped without SE_UPDATER_TEST_DB_HOST): Magento's hash rule.
     #[test]
+    #[ignore = "MySQL-backed: run `make test-db`"]
     fn import_check_matches_magento_change_detector() {
-        let Some(db) = crate::test_db::test_db() else {
-            return;
-        };
+        let db = crate::test_db::test_db();
         let mut fixture = db.fixture(false);
         fixture.create_table(
             "flag",

@@ -67,7 +67,7 @@ On a skip it still performs native side effects for the chosen generated-file mo
 
 ### Recurring Handlers
 
-Magento runs every enabled module's `Setup/Recurring.php` and `Setup/RecurringData.php` on each `setup:upgrade`. Each handler must be covered by a recurring profile (`profiles/builtin/recurring/` for Magento, `profiles/recurring/` for third-party, `.se-updater/recurring-profiles/` in the app root for local additions). The first two are embedded in the binary at build time; a source checkout at `<root>/rust/se-updater/profiles` takes precedence over the embedded copies. A profile:
+Magento runs every enabled module's `Setup/Recurring.php` and `Setup/RecurringData.php` on each `setup:upgrade`. Each handler must be covered by a recurring profile (`profiles/builtin/recurring/` for Magento, `profiles/recurring/` for third-party, `.se-updater/recurring-profiles/` in the app root for local additions). The first two are embedded in the binary at build time. For development, `SE_UPDATER_PROFILES_DIR=/path/to/se-updater/profiles` reads them from disk instead (its `builtin/recurring` and `recurring` subdirectories), so profile edits apply without a rebuild; a path that is not a directory is an error. Switching between embedded and on-disk profiles changes the profile payload hash, so a cached recurring plan is not reused across the switch. A profile:
 
 - binds the handler to code: `source_sha256` digests of the handler file and/or an exact Composer package version pin (development versions also need digests);
 - names a predicate mode; module-specific modes may only be used for their Magento module;

@@ -327,7 +327,7 @@ fn run() -> Result<()> {
         Commands::Rollout(command) => print_rollout(&root, command)?,
         Commands::Profiles(command) => {
             let manifest = build_manifest(&root)?;
-            let certifications = certify_profiles(&root, &manifest)?;
+            let certifications = certify_profiles(&root, profiles_dir().as_deref(), &manifest)?;
             if command.json {
                 print_json(&certifications, false)?;
             } else {
@@ -350,7 +350,7 @@ fn run() -> Result<()> {
         }
         Commands::RecurringPlan(command) if command.runtime => {
             let manifest = build_manifest(&root)?;
-            let profile_payload = recurring_profile_payload(&root)?;
+            let profile_payload = recurring_profile_payload(&root, profiles_dir().as_deref())?;
             let key_inputs = RuntimeKeyInputs::collect(
                 &root,
                 &manifest,
@@ -381,7 +381,7 @@ fn run() -> Result<()> {
             }
         }
         Commands::RecurringPlan(command) => {
-            let plan = build_recurring_plan_with_profiles(&root)?;
+            let plan = build_recurring_plan_with_profiles(&root, profiles_dir().as_deref())?;
             if command.json {
                 print_json(&plan, false)?;
             } else {
@@ -999,7 +999,7 @@ fn read_recurring(
     fresh_source: &str,
 ) -> RecurringRead {
     let mut read = RecurringRead::default();
-    let profile_payload = match recurring_profile_payload(root) {
+    let profile_payload = match recurring_profile_payload(root, profiles_dir().as_deref()) {
         Ok(payload) => payload,
         Err(error) => {
             read.error = Some(error.to_string());
@@ -1109,6 +1109,14 @@ fn recurring_decision_for_plan(decision: Decision, plan: &RecurringPlan) -> Deci
 }
 
 const DOCTOR_HINT: &str = "run `se-updater doctor` to check var/se-updater";
+
+/// Development override for the embedded recurring profiles (`SE_UPDATER_PROFILES_DIR`).
+/// The only place the variable is read.
+fn profiles_dir() -> Option<PathBuf> {
+    std::env::var_os(recurring_profiles::PROFILES_DIR_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Records a warning for bookkeeping that failed after the upgrade work was done. The run
 /// still succeeds: an unwritten state leaves the previous trusted state in place, so the next

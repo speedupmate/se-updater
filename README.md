@@ -199,7 +199,9 @@ To keep `bin/magento setup:upgrade` as the command, install the companion module
 ## Development
 
 ```bash
-make ci          # fmt check, clippy -D warnings, tests, release build: the same steps as GitHub CI
+make ci          # fmt, clippy -D warnings, php -l, cargo deny, tests, release build (as GitHub CI)
+make test-db     # the whole suite including the MySQL-backed tests, on a throwaway server
+make deny        # advisories, licenses, sources (needs: cargo install --locked cargo-deny)
 make test
 make fmt
 ```
@@ -224,6 +226,8 @@ The PHP that se-updater runs (DB probe, recurring planner and runtime probe, bri
 | `aarch64-apple-darwin` | `se-updater-vX.Y.Z-macos-arm64.tar.gz` |
 
 Each archive holds `se-updater`, `LICENSE` and `README.md`, with a `.sha256` next to it and an aggregate `sha256sums.txt` on the release.
+
+`cargo deny` (policy in `deny.toml`) fails on any vulnerability, unsound or unmaintained advisory, a yanked crate, a crate from outside crates.io, or a license not on the allow list. An advisory may only be ignored in `deny.toml` with a reason and a review date.
 
 Every action in the workflows is pinned by commit SHA (with the version in a comment); Dependabot (`.github/dependabot.yml`) proposes updates. To bump one by hand, resolve the tag with `git ls-remote --tags https://github.com/<owner>/<action>.git` and use the peeled (`^{}`) commit.
 

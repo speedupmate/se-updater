@@ -2,12 +2,13 @@
 name = "se-updater"
 version = "0.1.0"
 edition = "2021"
+# std file locking (File::lock / try_lock) is stable since 1.89.
+rust-version = "1.89"
 license = "MIT"
 
 [dependencies]
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
-fs2 = "0.4"
 ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

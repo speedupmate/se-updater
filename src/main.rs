@@ -139,6 +139,11 @@ struct UpgradeCommand {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     allow_selective: bool,
 
+    /// After a skip or selective run, say on stderr that native setup:upgrade did not run.
+    /// Stdout is unchanged either way.
+    #[arg(long, value_enum, default_value_t = SkipNoticeMode::Auto)]
+    skip_notice: SkipNoticeMode,
+
     /// Give up (exit 1, no work done) after waiting this many seconds for another
     /// se-updater run to release the lock. Default: wait until it is released.
     #[arg(long, value_name = "SECONDS")]
@@ -190,6 +195,25 @@ struct RolloutCommand {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SkipNoticeMode {
+    Auto,
+    Always,
+    Never,
+}
+
+impl SkipNoticeMode {
+    /// `auto` prints the notice only when stderr is a terminal, so logs and pipes stay
+    /// unchanged. Wrappers that pipe our stderr (the companion module) pass always/never.
+    fn resolve(self, stderr_is_terminal: bool) -> bool {
+        match self {
+            SkipNoticeMode::Always => true,
+            SkipNoticeMode::Never => false,
+            SkipNoticeMode::Auto => stderr_is_terminal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ColorMode {
     Auto,
     Always,
@@ -221,6 +245,7 @@ struct RunConfig {
     dry_run: bool,
     allow_selective: bool,
     lock_timeout: Option<u64>,
+    skip_notice: bool,
     native_args: Vec<String>,
 }
 
@@ -237,6 +262,7 @@ fn prime_run_config(command: PrimeCommand, color: bool) -> RunConfig {
         dry_run: command.dry_run,
         allow_selective: false,
         lock_timeout: command.lock_timeout,
+        skip_notice: false,
         native_args: command.native_args,
     }
 }
@@ -311,6 +337,10 @@ fn run() -> Result<()> {
                 dry_run: command.dry_run,
                 allow_selective: command.allow_selective,
                 lock_timeout: command.lock_timeout,
+                skip_notice: command.skip_notice.resolve({
+                    use std::io::IsTerminal;
+                    std::io::stderr().is_terminal()
+                }),
                 native_args: command.native_args,
             },
         )?,
@@ -611,7 +641,14 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     }
 
     match try_fast_path(&root, &config, &gathered, &mut report, total_start) {
-        FastPath::Completed => Ok(()),
+        FastPath::Completed => {
+            if config.skip_notice {
+                if let Some(notice) = skip_notice(&report) {
+                    eprintln!("{notice}");
+                }
+            }
+            Ok(())
+        }
         // The single native edge: planned native, or a fast path that fell back.
         FastPath::FallBack => run_native_path(
             &root,
@@ -620,6 +657,24 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             &mut report,
             total_start,
         ),
+    }
+}
+
+/// One stderr line after a skip or selective run, so a replay is not mistaken for a real
+/// native run. `None` when native ran.
+fn skip_notice(report: &RunReport) -> Option<String> {
+    let reason = serde_json::to_value(report.decision.reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string());
+    match report.outcome.kind {
+        OutcomeKind::Skipped => Some(format!(
+            "se-updater: native setup:upgrade was not run ({reason}); the output above is its recorded output"
+        )),
+        OutcomeKind::Selective => Some(
+            "se-updater: native setup:upgrade was not run (new metadata-only modules enabled by the selective path); the output above is synthesized from its recorded output".to_string(),
+        ),
+        _ => None,
     }
 }
 
@@ -2087,6 +2142,7 @@ mod tests {
             dry_run,
             allow_selective: true,
             lock_timeout,
+            skip_notice: false,
             native_args: Vec::new(),
         }
     }
@@ -2407,6 +2463,44 @@ mod tests {
     }
 
     #[test]
+    fn skip_notice_mode_resolves_like_color() {
+        assert!(SkipNoticeMode::Auto.resolve(true));
+        assert!(!SkipNoticeMode::Auto.resolve(false));
+        assert!(SkipNoticeMode::Always.resolve(false));
+        assert!(!SkipNoticeMode::Never.resolve(true));
+    }
+
+    #[test]
+    fn skip_notice_only_for_skip_and_selective_outcomes() {
+        let mut report = RunReport::new(
+            Operation::Upgrade,
+            false,
+            false,
+            false,
+            true,
+            true,
+            None,
+            Vec::new(),
+            decision::evaluate(&manifest(), None, None, None),
+            RunMetrics::default(),
+        );
+        for (kind, expected) in [
+            (OutcomeKind::Skipped, true),
+            (OutcomeKind::Selective, true),
+            (OutcomeKind::Native, false),
+            (OutcomeKind::NativeFailed, false),
+            (OutcomeKind::PlannedOnly, false),
+        ] {
+            report.outcome.kind = kind;
+            assert_eq!(skip_notice(&report).is_some(), expected, "{kind:?}");
+        }
+        report.outcome.kind = OutcomeKind::Skipped;
+        let notice = skip_notice(&report).expect("notice");
+        assert!(notice.contains("was not run"), "{notice}");
+        assert!(!notice.contains('\n'), "one line");
+    }
+
+    #[test]
     fn exit_code_preserves_native_code() {
         assert_eq!(exit_code(&Error::NativeExit(3)), 3);
         assert_eq!(exit_code(&Error::NativeExit(255)), 255);
@@ -2467,6 +2561,7 @@ mod tests {
                 dry_run: false,
                 allow_selective: true,
                 lock_timeout: None,
+                skip_notice: false,
                 native_args: Vec::new(),
             },
         );
@@ -2557,6 +2652,7 @@ mod tests {
                 dry_run: false,
                 allow_selective: true,
                 lock_timeout: None,
+                skip_notice: false,
                 native_args: Vec::new(),
             }
         }

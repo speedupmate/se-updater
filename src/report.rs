@@ -7,13 +7,70 @@ use crate::selective_executor::SelectiveExecutorResult;
 use crate::util::unix_now;
 use serde::{Deserialize, Serialize};
 
-pub const REPORT_SCHEMA_VERSION: u32 = 4;
+pub const REPORT_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     Upgrade,
     Prime,
+}
+
+/// What a run actually did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeKind {
+    Skipped,
+    Selective,
+    Native,
+    NativeFailed,
+    /// `--dry-run`: nothing executed.
+    PlannedOnly,
+}
+
+/// The path chosen before execution started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannedPath {
+    Skip,
+    Selective,
+    Native,
+}
+
+/// Where a planned skip or selective run gave up and handed over to native.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackStage {
+    SelectiveExecutor,
+    RecurringExecutor,
+    SkipSideEffects,
+    CachedOutputMissing,
+    RecurringGate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fallback {
+    pub stage: FallbackStage,
+    pub error: String,
+}
+
+/// Recorded outcome of a run (report schema 5). `kind` differs from `planned` only when
+/// `fallbacks` is non-empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOutcome {
+    pub kind: OutcomeKind,
+    pub planned: PlannedPath,
+    pub fallbacks: Vec<Fallback>,
+    pub warnings: Vec<String>,
+}
+
+impl RunOutcome {
+    pub fn fallback(&mut self, stage: FallbackStage, error: impl Into<String>) {
+        self.fallbacks.push(Fallback {
+            stage,
+            error: error.into(),
+        });
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -66,6 +123,7 @@ pub struct RunReport {
     pub selective_executor_result: Option<SelectiveExecutorResult>,
     pub skip_side_effect_strategy: Option<String>,
     pub state_updated: bool,
+    pub outcome: RunOutcome,
     pub decision: Decision,
     pub metrics: RunMetrics,
 }
@@ -112,6 +170,13 @@ impl RunReport {
             selective_executor_result: None,
             skip_side_effect_strategy: None,
             state_updated: false,
+            // Every exit path of run_upgrade overwrites this; native is the fail-closed default.
+            outcome: RunOutcome {
+                kind: OutcomeKind::Native,
+                planned: PlannedPath::Native,
+                fallbacks: Vec::new(),
+                warnings: Vec::new(),
+            },
             decision,
             metrics,
         }

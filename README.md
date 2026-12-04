@@ -436,7 +436,18 @@ Safe failure behavior is intentional:
 | `history` / `rollout` | Recent run reports and rollout summary |
 | `manifest` / `db-state` | Raw setup-input manifest and DB setup state |
 
-Run reports (`var/se-updater/last-decision.json`, `history.jsonl`) use report schema 4.
+Run reports (`var/se-updater/last-decision.json`, `history.jsonl`) use report schema 5. Each report records what actually happened in `outcome`:
+
+```json
+"outcome": {
+  "kind": "skipped | selective | native | native_failed | planned_only",
+  "planned": "skip | selective | native",
+  "fallbacks": [{ "stage": "selective_executor | recurring_executor | skip_side_effects | cached_output_missing | recurring_gate", "error": "…" }],
+  "warnings": ["…"]
+}
+```
+
+`planned` is the path chosen before execution; `kind` differs from it only when a fallback handed over to native. `rollout` and `history` use `outcome.kind` and still read schema 4 entries by inference.
 
 ## Verification
 

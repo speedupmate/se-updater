@@ -82,6 +82,12 @@ pub enum Error {
     #[error("native command failed with exit code {0}")]
     NativeExit(i32),
 
+    #[error("could not start config snapshot probe: {0}")]
+    ConfigSnapshotStart(std::io::Error),
+
+    #[error("config snapshot probe failed with exit code {code:?}: {stderr}")]
+    ConfigSnapshotExit { code: Option<i32>, stderr: String },
+
     #[error("timed out after {seconds}s waiting for lock {path}")]
     LockTimeout { path: PathBuf, seconds: u64 },
 }

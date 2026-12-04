@@ -17,6 +17,7 @@ pub struct DoctorReport {
     pub lock: DoctorCheck,
     pub runtime_writable: DoctorCheck,
     pub php_payloads: DoctorCheck,
+    pub file_modes: DoctorCheck,
     pub manifest_hash: Option<String>,
     pub db_hash: Option<String>,
     pub state_manifest_hash: Option<String>,
@@ -121,6 +122,7 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
 
     let runtime_writable = check_runtime_writable(root, &mut issues);
     let php_payloads = check_php_payloads(root, &mut issues);
+    let file_modes = check_file_modes(root, &mut issues);
     let ok = issues.is_empty();
 
     DoctorReport {
@@ -132,11 +134,42 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
         lock,
         runtime_writable,
         php_payloads,
+        file_modes,
         manifest_hash,
         db_hash,
         state_manifest_hash,
         state_db_hash,
         issues,
+    }
+}
+
+/// State and report files readable by other users (written by an older version; the next
+/// write tightens them).
+fn check_file_modes(root: &Path, issues: &mut Vec<String>) -> DoctorCheck {
+    use std::os::unix::fs::PermissionsExt;
+    let open = [
+        crate::state::state_path(root),
+        crate::state::last_decision_path(root),
+        crate::state::history_path(root),
+        crate::state::rotated_history_path(root),
+    ]
+    .into_iter()
+    .filter(|path| {
+        std::fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o007 != 0)
+    })
+    .map(|path| path.display().to_string())
+    .collect::<Vec<_>>();
+    if open.is_empty() {
+        return DoctorCheck::ok("state and report files are not readable by others");
+    }
+    let message = format!(
+        "readable by other users (tightened on the next write, or chmod 0640): {}",
+        open.join(", ")
+    );
+    issues.push(message.clone());
+    DoctorCheck {
+        ok: false,
+        detail: message,
     }
 }
 

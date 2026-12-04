@@ -8,6 +8,7 @@ mod error;
 mod lock;
 mod manifest;
 mod native;
+mod plan;
 mod recurring;
 mod recurring_executor;
 mod recurring_profiles;
@@ -18,11 +19,11 @@ mod selective_executor;
 mod state;
 mod util;
 
-use changed_plan::{build_changed_plan, ChangedPlan, ChangedPlanRecommendation};
+use changed_plan::{build_changed_plan, ChangedPlan};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use cleanup::run_skip_side_effects;
 use db::DbState;
-use decision::{Decision, DecisionAction, DecisionReason};
+use decision::{Decision, DecisionAction};
 use error::{Error, Result};
 use lock::SetupLock;
 use manifest::{build_manifest, Manifest};
@@ -40,9 +41,7 @@ use recurring_runtime::{
     profile_payload_hash, read_recurring_runtime_state, RecurringRuntimeState, RuntimeKeyInputs,
 };
 use report::{FallbackStage, Operation, OutcomeKind, PlannedPath, RunMetrics, RunReport};
-use selective_executor::{
-    execute_metadata_only_modules, metadata_only_module_names, synthesize_native_output,
-};
+use selective_executor::{execute_metadata_only_modules, synthesize_native_output};
 use state::{append_history, load_state, read_history, write_last_decision, write_state, State};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -208,6 +207,7 @@ impl ColorMode {
     }
 }
 
+#[derive(Debug, Clone)]
 struct RunConfig {
     operation: Operation,
     color: bool,
@@ -474,24 +474,28 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         color: config.color,
         extra_args: config.native_args.clone(),
     };
+    let policy = plan::Policy {
+        allow_selective: config.allow_selective,
+        monitor: config.monitor,
+        force_native: config.force_native,
+        has_extra_args: native_upgrade.has_extra_args(),
+        keep_generated: config.keep_generated,
+    };
+    let state_invalid = state_load_error.is_some();
 
     let decision_start = Instant::now();
-    let mut decision = if config.force_native {
-        decision::forced_native(&manifest, state.as_ref(), db_state.as_ref(), db_error)
-    } else if native_upgrade.has_extra_args() {
-        decision::unsupported_native_args(&manifest, state.as_ref(), db_state.as_ref(), db_error)
-    } else if state_load_error.is_some() {
-        decision::state_invalid(&manifest, db_state.as_ref(), db_error)
-    } else {
-        decision::evaluate(&manifest, state.as_ref(), db_state.as_ref(), db_error)
-    };
+    let base_decision = plan::base_decision(
+        &policy,
+        &manifest,
+        state.as_ref(),
+        state_invalid,
+        db_state.as_ref(),
+        db_error,
+    );
     metrics.decision_ms = Some(elapsed_ms(decision_start));
 
-    let changed_plan = if !config.force_native
-        && !native_upgrade.has_extra_args()
-        && state_load_error.is_none()
-        && decision.reason == DecisionReason::ManifestChanged
-    {
+    // Gather, first read: the changed plan (reads module files).
+    let changed_plan = if plan::wants_changed_plan(&policy, state_invalid, &base_decision) {
         let selective_plan_start = Instant::now();
         let plan = build_changed_plan(&root, &manifest, state.as_ref());
         metrics.selective_plan_ms = Some(elapsed_ms(selective_plan_start));
@@ -500,36 +504,43 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         None
     };
 
-    // A composer.lock change explained package by package needs no native setup. It still
-    // passes the recurring gate, with a fresh plan because vendor code changed.
-    let explained_skip = would_attempt_explained_skip(
-        &config,
-        &decision,
+    // Pure pre-decision: the recurring gate needs to know whether an explained skip is on.
+    let pre_gate = plan::pre_gate(
+        &policy,
+        base_decision,
         state.as_ref(),
         db_state.as_ref(),
         changed_plan.as_ref(),
     );
-    if explained_skip {
-        decision = decision::explained_change_skip(decision);
-    }
 
-    let recurring_gate = if config.force_native || native_upgrade.has_extra_args() {
-        RecurringGateResult::skipped(decision)
+    // Gather, second read: the recurring gate (planner, runtime probe).
+    let recurring_gate = if policy.runs_recurring_gate() {
+        let plan_cache_state = if pre_gate.force_replan {
+            None
+        } else {
+            state.as_ref()
+        };
+        apply_recurring_gate(&root, &manifest, pre_gate.decision, plan_cache_state)
     } else {
-        let force_replan = explained_skip
-            && changed_plan
-                .as_ref()
-                .is_some_and(explained_change_touches_code);
-        let plan_cache_state = if force_replan { None } else { state.as_ref() };
-        apply_recurring_gate(&root, &manifest, decision, plan_cache_state)
-    };
-    decision = if config.monitor {
-        decision::monitor_decision(recurring_gate.decision)
-    } else {
-        recurring_gate.decision
+        RecurringGateResult::skipped(pre_gate.decision)
     };
     metrics.recurring_plan_ms = recurring_gate.plan_ms;
     metrics.recurring_runtime_ms = recurring_gate.runtime_ms;
+
+    // Pure decide.
+    let run_plan = plan::decide(
+        &policy,
+        recurring_gate.decision.clone(),
+        state.as_ref(),
+        db_state.as_ref(),
+        changed_plan.as_ref(),
+        plan::GateView {
+            plan: recurring_gate.plan.as_ref(),
+            error: recurring_gate.error.as_deref(),
+        },
+    );
+    let decision = run_plan.decision.clone();
+
     let native_command = native_upgrade.command_preview();
     let mut report = RunReport::new(
         config.operation,
@@ -551,9 +562,19 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     report.recurring_plan_error = recurring_gate.error.clone();
     if let Some(error) = &recurring_gate.error {
         report.state_capture_error = Some(format!("recurring plan failed: {error}"));
-        report
-            .outcome
-            .fallback(FallbackStage::RecurringGate, error.clone());
+    }
+    report.outcome.planned = run_plan.planned;
+    report.outcome.fallbacks = run_plan.fallbacks.clone();
+    // Schema 4 fields, kept for existing readers.
+    for fallback in &run_plan.fallbacks {
+        if fallback.stage == FallbackStage::CachedOutputMissing {
+            match run_plan.planned {
+                PlannedPath::Selective => {
+                    report.selective_executor_error = Some(fallback.error.clone())
+                }
+                _ => report.state_capture_error = Some(fallback.error.clone()),
+            }
+        }
     }
 
     if config.explain || config.dry_run {
@@ -570,56 +591,23 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     }
 
     if config.dry_run {
-        let (planned, message) = if would_attempt_selective(
-            &config,
-            &decision,
-            state.as_ref(),
-            db_state.as_ref(),
-            report.changed_plan.as_ref(),
-        ) && state
-            .as_ref()
-            .and_then(|state| state.native_output_for(config.keep_generated))
-            .is_some()
-        {
-            let modules = report
-                .changed_plan
-                .as_ref()
-                .and_then(metadata_only_module_names)
-                .unwrap_or_default();
-            (
-                PlannedPath::Selective,
-                format!(
-                    "se-updater: dry-run would execute selective metadata-only setup path for module(s): {}",
-                    modules.join(", ")
-                ),
-            )
-        } else if decision.action == DecisionAction::Skip {
-            if report
-                .recurring_plan
-                .as_ref()
-                .is_some_and(has_handlers_to_execute)
-            {
-                (
-                    PlannedPath::Skip,
-                    "se-updater: dry-run would execute recurring bridge handlers and skip native setup:upgrade".to_string(),
-                )
-            } else {
-                (
-                    PlannedPath::Skip,
-                    "se-updater: dry-run would skip native setup:upgrade".to_string(),
-                )
-            }
-        } else {
-            (
-                PlannedPath::Native,
-                format!(
-                    "se-updater: dry-run would execute: {}",
-                    native_upgrade.command_preview().join(" ")
-                ),
-            )
+        let message = match &run_plan.execute {
+            plan::Execute::Selective { modules } => format!(
+                "se-updater: dry-run would execute selective metadata-only setup path for module(s): {}",
+                modules.join(", ")
+            ),
+            plan::Execute::Skip {
+                execute_recurring: true,
+            } => "se-updater: dry-run would execute recurring bridge handlers and skip native setup:upgrade".to_string(),
+            plan::Execute::Skip {
+                execute_recurring: false,
+            } => "se-updater: dry-run would skip native setup:upgrade".to_string(),
+            plan::Execute::Native => format!(
+                "se-updater: dry-run would execute: {}",
+                native_upgrade.command_preview().join(" ")
+            ),
         };
         report.outcome.kind = OutcomeKind::PlannedOnly;
-        report.outcome.planned = planned;
         if setup_lock.is_some() {
             finish_report(&root, &mut report, total_start);
         }
@@ -627,21 +615,17 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         return Ok(());
     }
 
-    if would_attempt_selective(
-        &config,
-        &decision,
-        state.as_ref(),
-        db_state.as_ref(),
-        report.changed_plan.as_ref(),
-    ) {
-        report.outcome.planned = PlannedPath::Selective;
-        if let (Some(plan), Some(cached_output)) = (
-            report.changed_plan.clone(),
-            state
-                .as_ref()
-                .and_then(|state| state.native_output_for(config.keep_generated))
-                .cloned(),
-        ) {
+    let cached_output = state
+        .as_ref()
+        .and_then(|state| state.native_output_for(config.keep_generated))
+        .cloned();
+
+    match (&run_plan.execute, cached_output) {
+        (plan::Execute::Selective { .. }, Some(cached_output)) => {
+            let plan = report
+                .changed_plan
+                .clone()
+                .expect("decide only plans selective with a changed plan");
             let selective_execute_start = Instant::now();
             let selective_result = run_selective_metadata_path(
                 &root,
@@ -653,49 +637,35 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 &mut report,
                 total_start,
             );
-            if selective_result.is_ok() {
-                return Ok(());
+            match selective_result {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    report.metrics.selective_execute_ms = Some(elapsed_ms(selective_execute_start));
+                    report.selective_executor_error = Some(format!(
+                        "selective metadata-only path failed; executing native setup:upgrade: {error}"
+                    ));
+                    report
+                        .outcome
+                        .fallback(FallbackStage::SelectiveExecutor, error.to_string());
+                }
             }
-            report.metrics.selective_execute_ms = Some(elapsed_ms(selective_execute_start));
-            if let Err(error) = selective_result {
-                report.selective_executor_error = Some(format!(
-                    "selective metadata-only path failed; executing native setup:upgrade: {error}"
-                ));
-                report
-                    .outcome
-                    .fallback(FallbackStage::SelectiveExecutor, error.to_string());
-            }
-        } else {
-            let message = "selective metadata-only path requires cached native output for requested generated-file mode";
-            report.selective_executor_error = Some(message.to_string());
-            report
-                .outcome
-                .fallback(FallbackStage::CachedOutputMissing, message);
         }
-    }
-
-    if decision.action == DecisionAction::Skip {
-        report.outcome.planned = PlannedPath::Skip;
-        if let Some(cached_output) = state
-            .as_ref()
-            .and_then(|state| state.native_output_for(config.keep_generated))
-        {
-            let executable_recurring_plan = report
-                .recurring_plan
-                .as_ref()
-                .filter(|plan| has_handlers_to_execute(plan))
-                .cloned();
-            if let Some(plan) = executable_recurring_plan {
+        (plan::Execute::Skip { execute_recurring }, Some(cached_output)) => {
+            let mut recurring_failed = false;
+            if *execute_recurring {
+                let plan = report
+                    .recurring_plan
+                    .clone()
+                    .expect("decide only plans recurring execution with a recurring plan");
                 let recurring_execute_start = Instant::now();
-                match execute_recurring_handlers(&root, &plan) {
-                    Ok(result) => {
-                        report.metrics.recurring_execute_ms =
-                            Some(elapsed_ms(recurring_execute_start));
-                        report.recurring_executor_result = Some(result);
-                    }
+                let result = execute_recurring_handlers(&root, &plan);
+                report.metrics.recurring_execute_ms = Some(elapsed_ms(recurring_execute_start));
+                match result {
+                    Ok(result) => report.recurring_executor_result = Some(result),
                     Err(error) => {
-                        report.metrics.recurring_execute_ms =
-                            Some(elapsed_ms(recurring_execute_start));
+                        // Some handlers may have run; native Magento is the fail-closed
+                        // completion path for partial bridge failures.
+                        recurring_failed = true;
                         report.recurring_executor_error = Some(format!(
                             "recurring executor failed; executing native setup:upgrade: {error}"
                         ));
@@ -706,13 +676,11 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                     }
                 }
             }
-            if report.recurring_executor_error.is_some() {
-                // Fall through to native fallback below. Some recurring handlers may have run, but
-                // native Magento is the fail-closed completion path for partial bridge failures.
-            } else {
+            if !recurring_failed {
                 let side_effect_start = Instant::now();
                 match run_skip_side_effects(&root, config.keep_generated) {
                     Ok(cleanup_output) => {
+                        // Point of no return: the skip's side effects are done.
                         report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
                         report.skip_side_effect_strategy = cleanup_output.cache_strategy.clone();
                         if let (Some(current_db_state), Some(recurring_plan), Some(runtime_state)) = (
@@ -738,10 +706,10 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                         report.outcome.kind = OutcomeKind::Skipped;
                         finish_report(&root, &mut report, total_start);
                         if config.keep_generated {
-                            replay_native_output(cached_output, config.color);
+                            replay_native_output(&cached_output, config.color);
                         } else {
                             replay_native_output_with_cleanup(
-                                cached_output,
+                                &cached_output,
                                 &cleanup_output.messages,
                                 config.color,
                             );
@@ -759,13 +727,9 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                     }
                 }
             }
-        } else {
-            let message = "matching state does not contain cached native output for requested generated-file mode; executing native setup:upgrade to refresh output-compatible state";
-            report.state_capture_error = Some(message.to_string());
-            report
-                .outcome
-                .fallback(FallbackStage::CachedOutputMissing, message);
         }
+        // Native, or a fast path whose cached output is missing (decide recorded the fallback).
+        _ => {}
     }
 
     report.native_executed = true;
@@ -848,86 +812,6 @@ fn capture_baselines(
         composer_lock::read_lock_snapshot(root).ok().flatten(),
         recurring_runtime::recurring_config_inputs(root, manifest).ok(),
     )
-}
-
-fn would_attempt_selective(
-    config: &RunConfig,
-    decision: &Decision,
-    state: Option<&State>,
-    db_state: Option<&DbState>,
-    changed_plan: Option<&ChangedPlan>,
-) -> bool {
-    if !config.allow_selective
-        || config.monitor
-        || config.force_native
-        || !config.native_args.is_empty()
-    {
-        return false;
-    }
-    if decision.action != DecisionAction::NativeFallback
-        || decision.reason != DecisionReason::ManifestChanged
-    {
-        return false;
-    }
-    let Some(plan) = changed_plan else {
-        return false;
-    };
-    if plan.recommendation != ChangedPlanRecommendation::CandidateSelectiveFastPath
-        || metadata_only_module_names(plan).is_none()
-    {
-        return false;
-    }
-
-    db_state_matches_baseline(state, db_state)
-}
-
-/// An explained lock change with an updated module package changed vendor code that recurring
-/// handlers might reach, so the cached recurring plan must not be reused. Metadata-only and
-/// metapackage changes, and new libraries nothing references, keep the cache valid.
-fn explained_change_touches_code(plan: &ChangedPlan) -> bool {
-    plan.composer_lock.as_ref().is_some_and(|lock| {
-        lock.packages
-            .iter()
-            .any(|package| package.verdict != changed_plan::PackageVerdict::Neutral)
-    })
-}
-
-fn would_attempt_explained_skip(
-    config: &RunConfig,
-    decision: &Decision,
-    state: Option<&State>,
-    db_state: Option<&DbState>,
-    changed_plan: Option<&ChangedPlan>,
-) -> bool {
-    if !config.allow_selective
-        || config.monitor
-        || config.force_native
-        || !config.native_args.is_empty()
-    {
-        return false;
-    }
-    if decision.action != DecisionAction::NativeFallback
-        || decision.reason != DecisionReason::ManifestChanged
-    {
-        return false;
-    }
-    if changed_plan.map(|plan| plan.recommendation)
-        != Some(ChangedPlanRecommendation::NoSetupChange)
-    {
-        return false;
-    }
-
-    db_state_matches_baseline(state, db_state)
-}
-
-fn db_state_matches_baseline(state: Option<&State>, db_state: Option<&DbState>) -> bool {
-    let Some(previous_db) = state.and_then(|state| state.last_success_db_state.as_ref()) else {
-        return false;
-    };
-    let Some(current_db) = db_state else {
-        return false;
-    };
-    previous_db.hash == current_db.hash
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1713,6 +1597,8 @@ fn print_list(label: &str, values: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::changed_plan::ChangedPlanRecommendation;
+    use crate::decision::DecisionReason;
     use crate::manifest::{Manifest, ManifestStats};
     use crate::recurring::{RecurringAction, RecurringKind, RecurringSummary};
     use crate::recurring_runtime::RecurringRuntimeSection;
@@ -1777,130 +1663,366 @@ mod tests {
         assert!(!config.monitor);
     }
 
+    fn policy(config: &RunConfig) -> plan::Policy {
+        plan::Policy {
+            allow_selective: config.allow_selective,
+            monitor: config.monitor,
+            force_native: config.force_native,
+            has_extra_args: !config.native_args.is_empty(),
+            keep_generated: config.keep_generated,
+        }
+    }
+
+    fn no_gate() -> plan::GateView<'static> {
+        plan::GateView {
+            plan: None,
+            error: None,
+        }
+    }
+
+    /// One row per guard: every guard that fails turns the selective candidate into native.
     #[test]
-    fn selective_attempt_requires_every_guard() {
+    fn decide_table_for_selective_candidate() {
         let fixture = SelectiveFixture::new();
-        assert!(
-            fixture.attempt(&fixture.config(), Some(&fixture.db)),
-            "baseline fixture must qualify"
-        );
-
-        let mut config = fixture.config();
-        config.allow_selective = false;
-        assert!(
-            !fixture.attempt(&config, Some(&fixture.db)),
-            "allow_selective=false"
-        );
-
-        let mut config = fixture.config();
-        config.monitor = true;
-        assert!(!fixture.attempt(&config, Some(&fixture.db)), "monitor");
-
-        let mut config = fixture.config();
-        config.force_native = true;
-        assert!(!fixture.attempt(&config, Some(&fixture.db)), "force_native");
-
-        let mut config = fixture.config();
-        config.native_args = vec!["--safe-mode=1".to_string()];
-        assert!(
-            !fixture.attempt(&config, Some(&fixture.db)),
-            "extra native args"
-        );
-
-        let changed_db = db_state("other-db");
-        assert!(
-            !fixture.attempt(&fixture.config(), Some(&changed_db)),
-            "DB mismatch"
-        );
-        assert!(!fixture.attempt(&fixture.config(), None), "DB probe failed");
-
+        let base = fixture.config();
         let mut no_baseline_db = fixture.state.clone();
         no_baseline_db.last_success_db_state = None;
-        assert!(
-            !would_attempt_selective(
-                &fixture.config(),
-                &fixture.decision,
-                Some(&no_baseline_db),
-                Some(&fixture.db),
-                Some(&fixture.plan),
-            ),
-            "no stored DB state"
-        );
-
+        let mut no_cached_output = fixture.state.clone();
+        no_cached_output.last_success_native_outputs.clear();
         let mut native_plan = fixture.plan.clone();
         native_plan.recommendation = ChangedPlanRecommendation::NativeFallback;
-        assert!(
-            !would_attempt_selective(
-                &fixture.config(),
-                &fixture.decision,
-                Some(&fixture.state),
-                Some(&fixture.db),
-                Some(&native_plan),
-            ),
-            "native recommendation"
-        );
+        let other_db = db_state("other-db");
 
-        let mut skip_decision = fixture.decision.clone();
-        skip_decision.action = DecisionAction::Skip;
-        skip_decision.reason = DecisionReason::ManifestMatch;
-        assert!(
-            !would_attempt_selective(
-                &fixture.config(),
-                &skip_decision,
-                Some(&fixture.state),
-                Some(&fixture.db),
-                Some(&fixture.plan),
-            ),
-            "not a manifest change"
-        );
+        struct Row<'a> {
+            name: &'a str,
+            config: RunConfig,
+            state: &'a State,
+            db: Option<&'a DbState>,
+            plan: &'a ChangedPlan,
+            execute: plan::Execute,
+            planned: PlannedPath,
+            fallbacks: Vec<FallbackStage>,
+        }
+        let selective = plan::Execute::Selective {
+            modules: vec!["Acme_Foo".to_string()],
+        };
+        let with = |change: &dyn Fn(&mut RunConfig)| {
+            let mut config = base.clone();
+            change(&mut config);
+            config
+        };
+        let rows = vec![
+            Row {
+                name: "baseline qualifies",
+                config: base.clone(),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: selective.clone(),
+                planned: PlannedPath::Selective,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "allow_selective=false",
+                config: with(&|c| c.allow_selective = false),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "monitor",
+                config: with(&|c| c.monitor = true),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "force_native",
+                config: with(&|c| c.force_native = true),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "extra native args",
+                config: with(&|c| c.native_args = vec!["--safe-mode=1".to_string()]),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "DB mismatch",
+                config: base.clone(),
+                state: &fixture.state,
+                db: Some(&other_db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "DB probe failed",
+                config: base.clone(),
+                state: &fixture.state,
+                db: None,
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "no stored DB state",
+                config: base.clone(),
+                state: &no_baseline_db,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "native recommendation",
+                config: base.clone(),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &native_plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "missing cached output",
+                config: base.clone(),
+                state: &no_cached_output,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Selective,
+                fallbacks: vec![FallbackStage::CachedOutputMissing],
+            },
+        ];
+
+        for row in rows {
+            let policy = policy(&row.config);
+            let decided = plan::decide(
+                &policy,
+                fixture.decision.clone(),
+                Some(row.state),
+                row.db,
+                Some(row.plan),
+                no_gate(),
+            );
+            assert_eq!(decided.execute, row.execute, "{}", row.name);
+            assert_eq!(decided.planned, row.planned, "{}", row.name);
+            assert_eq!(
+                decided
+                    .fallbacks
+                    .iter()
+                    .map(|f| f.stage)
+                    .collect::<Vec<_>>(),
+                row.fallbacks,
+                "{}",
+                row.name
+            );
+            if row.config.monitor {
+                assert_eq!(decided.decision.action, DecisionAction::MonitorOnly);
+            }
+        }
     }
 
     #[test]
-    fn explained_skip_requires_every_guard() {
+    fn decide_table_for_skip_decisions() {
+        let fixture = SelectiveFixture::new();
+        let config = fixture.config();
+        let policy = policy(&config);
+        let skip = decision::evaluate(&manifest(), Some(&fixture.state), Some(&fixture.db), None);
+        assert_eq!(skip.action, DecisionAction::Skip);
+        let clean = recurring_plan("Magento_Indexer", RecurringAction::PredicateSkip);
+        let dirty = recurring_plan("Magento_Indexer", RecurringAction::RequiresNative);
+        let mut no_cached_output = fixture.state.clone();
+        no_cached_output.last_success_native_outputs.clear();
+
+        let decided = plan::decide(
+            &policy,
+            skip.clone(),
+            Some(&fixture.state),
+            Some(&fixture.db),
+            None,
+            plan::GateView {
+                plan: Some(&clean),
+                error: None,
+            },
+        );
+        assert_eq!(
+            decided.execute,
+            plan::Execute::Skip {
+                execute_recurring: false
+            }
+        );
+        assert_eq!(decided.planned, PlannedPath::Skip);
+
+        let decided = plan::decide(
+            &policy,
+            skip.clone(),
+            Some(&fixture.state),
+            Some(&fixture.db),
+            None,
+            plan::GateView {
+                plan: Some(&dirty),
+                error: None,
+            },
+        );
+        assert_eq!(
+            decided.execute,
+            plan::Execute::Skip {
+                execute_recurring: true
+            }
+        );
+
+        let decided = plan::decide(
+            &policy,
+            skip.clone(),
+            Some(&no_cached_output),
+            Some(&fixture.db),
+            None,
+            plan::GateView {
+                plan: Some(&clean),
+                error: None,
+            },
+        );
+        assert_eq!(decided.execute, plan::Execute::Native);
+        assert_eq!(decided.planned, PlannedPath::Skip);
+        assert_eq!(
+            decided.fallbacks[0].stage,
+            FallbackStage::CachedOutputMissing
+        );
+
+        let mut monitor = config.clone();
+        monitor.monitor = true;
+        let decided = plan::decide(
+            &policy_for(&monitor),
+            skip.clone(),
+            Some(&fixture.state),
+            Some(&fixture.db),
+            None,
+            plan::GateView {
+                plan: Some(&clean),
+                error: None,
+            },
+        );
+        assert_eq!(decided.execute, plan::Execute::Native);
+        assert_eq!(decided.decision.action, DecisionAction::MonitorOnly);
+
+        // A failed recurring gate turns the skip into native before decide; decide records why.
+        let gated = decision::recurring_setup_required(skip);
+        let decided = plan::decide(
+            &policy,
+            gated,
+            Some(&fixture.state),
+            Some(&fixture.db),
+            None,
+            plan::GateView {
+                plan: None,
+                error: Some("planner failed"),
+            },
+        );
+        assert_eq!(decided.execute, plan::Execute::Native);
+        assert_eq!(decided.planned, PlannedPath::Native);
+        assert_eq!(decided.fallbacks[0].stage, FallbackStage::RecurringGate);
+    }
+
+    fn policy_for(config: &RunConfig) -> plan::Policy {
+        policy(config)
+    }
+
+    #[test]
+    fn pre_gate_table_for_explained_skip() {
         let fixture = SelectiveFixture::new();
         let mut plan = fixture.plan.clone();
         plan.recommendation = ChangedPlanRecommendation::NoSetupChange;
-        let attempt = |config: &RunConfig, db: Option<&DbState>, plan: &ChangedPlan| {
-            would_attempt_explained_skip(
-                config,
-                &fixture.decision,
+        let explained = |config: &RunConfig, db: Option<&DbState>, plan: &ChangedPlan| {
+            plan::pre_gate(
+                &policy(config),
+                fixture.decision.clone(),
                 Some(&fixture.state),
                 db,
                 Some(plan),
             )
         };
 
-        assert!(
-            attempt(&fixture.config(), Some(&fixture.db), &plan),
+        let gate = explained(&fixture.config(), Some(&fixture.db), &plan);
+        assert_eq!(
+            gate.decision.reason,
+            DecisionReason::ManifestChangeExplained,
             "baseline qualifies"
         );
+        assert_eq!(gate.decision.action, DecisionAction::Skip);
+        assert_eq!(
+            gate.decision.reason,
+            DecisionReason::ManifestChangeExplained
+        );
+        assert!(!gate.force_replan, "no package code changed");
 
         let mut config = fixture.config();
         config.allow_selective = false;
         assert!(
-            !attempt(&config, Some(&fixture.db), &plan),
+            explained(&config, Some(&fixture.db), &plan).decision.reason
+                != DecisionReason::ManifestChangeExplained,
             "allow_selective=false"
         );
         let mut config = fixture.config();
         config.monitor = true;
-        assert!(!attempt(&config, Some(&fixture.db), &plan), "monitor");
+        assert!(
+            explained(&config, Some(&fixture.db), &plan).decision.reason
+                != DecisionReason::ManifestChangeExplained,
+            "monitor"
+        );
         let mut config = fixture.config();
         config.force_native = true;
-        assert!(!attempt(&config, Some(&fixture.db), &plan), "force_native");
+        assert!(
+            explained(&config, Some(&fixture.db), &plan).decision.reason
+                != DecisionReason::ManifestChangeExplained,
+            "force_native"
+        );
         let mut config = fixture.config();
         config.native_args = vec!["--safe-mode=1".to_string()];
         assert!(
-            !attempt(&config, Some(&fixture.db), &plan),
+            explained(&config, Some(&fixture.db), &plan).decision.reason
+                != DecisionReason::ManifestChangeExplained,
             "extra native args"
         );
         assert!(
-            !attempt(&fixture.config(), Some(&db_state("other")), &plan),
+            explained(&fixture.config(), Some(&db_state("other")), &plan)
+                .decision
+                .reason
+                != DecisionReason::ManifestChangeExplained,
             "DB mismatch"
         );
-        assert!(!attempt(&fixture.config(), None, &plan), "DB probe failed");
         assert!(
-            !attempt(&fixture.config(), Some(&fixture.db), &fixture.plan),
+            explained(&fixture.config(), None, &plan).decision.reason
+                != DecisionReason::ManifestChangeExplained,
+            "DB probe failed"
+        );
+        let not_explained = explained(&fixture.config(), Some(&fixture.db), &fixture.plan);
+        assert!(
+            not_explained.decision.reason != DecisionReason::ManifestChangeExplained,
             "selective candidate is not an explained skip"
+        );
+        assert_eq!(
+            not_explained.decision.action,
+            DecisionAction::NativeFallback
         );
 
         let mut lock_plan = plan.clone();
@@ -1910,7 +2032,7 @@ mod tests {
             blockers: Vec::new(),
         });
         assert!(
-            !explained_change_touches_code(&lock_plan),
+            !plan::explained_change_touches_code(&lock_plan),
             "metadata-only keeps the plan cache"
         );
         lock_plan
@@ -1926,13 +2048,13 @@ mod tests {
                 reason: "test".to_string(),
             });
         assert!(
-            explained_change_touches_code(&lock_plan),
+            plan::explained_change_touches_code(&lock_plan),
             "updated module forces a replan"
         );
-
-        let skip = decision::explained_change_skip(fixture.decision.clone());
-        assert_eq!(skip.action, DecisionAction::Skip);
-        assert_eq!(skip.reason, DecisionReason::ManifestChangeExplained);
+        assert!(
+            explained(&fixture.config(), Some(&fixture.db), &lock_plan).force_replan,
+            "the forced replan survives the move into decide"
+        );
     }
 
     fn minimal_root() -> tempfile::TempDir {
@@ -2219,7 +2341,12 @@ mod tests {
                 "<config><module name=\"Acme_Foo\"/></config>",
             );
             let db = db_state("baseline");
-            let state = State::new(manifest(), Some(db.clone()));
+            let mut state = State::new(manifest(), Some(db.clone()));
+            state.last_success_native_outputs = vec![NativeOutput {
+                keep_generated: true,
+                stdout: "cached".to_string(),
+                ..Default::default()
+            }];
             let mut current = manifest();
             current.manifest_hash = "changed".to_string();
             current.entries = vec![
@@ -2265,16 +2392,6 @@ mod tests {
                 lock_timeout: None,
                 native_args: Vec::new(),
             }
-        }
-
-        fn attempt(&self, config: &RunConfig, db: Option<&DbState>) -> bool {
-            would_attempt_selective(
-                config,
-                &self.decision,
-                Some(&self.state),
-                db,
-                Some(&self.plan),
-            )
         }
     }
 

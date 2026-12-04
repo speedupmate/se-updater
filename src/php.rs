@@ -12,8 +12,25 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Shared DB connection prelude (`se_updater_connect()` and helpers).
+/// Shared prelude for every script (`se_updater_fail`, `se_updater_exception_message`).
+pub const COMMON_PHP: &str = include_str!("../php/_common.php");
+
+/// Shared DB connection prelude (`se_updater_connect()` and identifier helpers).
 pub const CONNECT_PHP: &str = include_str!("../php/_connect.php");
+
+/// The script as PHP receives it: `_common.php`, then `_connect.php` when asked for, then the
+/// script body, with one opening tag.
+pub fn assemble(script: &str, with_connect: bool) -> String {
+    let body = |source: &str| source.strip_prefix("<?php").unwrap_or(source).to_string();
+    let mut assembled = COMMON_PHP.to_string();
+    if with_connect {
+        assembled.push('\n');
+        assembled.push_str(&body(CONNECT_PHP));
+    }
+    assembled.push('\n');
+    assembled.push_str(&body(script));
+    assembled
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct PhpRun<'a> {
@@ -108,12 +125,7 @@ pub fn run_with_binary(binary: &PhpBinary, root: &Path, run: PhpRun<'_>) -> io::
         command.env(format!("{name}_FILE"), &file.path);
     }
 
-    let source = if run.with_connect {
-        let body = run.script.strip_prefix("<?php").unwrap_or(run.script);
-        std::borrow::Cow::Owned(format!("{CONNECT_PHP}\n{body}"))
-    } else {
-        std::borrow::Cow::Borrowed(run.script)
-    };
+    let source = assemble(run.script, run.with_connect);
 
     let output = spawn_with_script(command, source.as_bytes()).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound
@@ -438,5 +450,47 @@ mod tests {
         .expect_err("cannot start");
         assert!(error.to_string().contains(PHP_ENV), "{error}");
         assert!(error.to_string().contains("/nonexistent/php8.9"), "{error}");
+    }
+
+    /// Every script, assembled as the runner sends it (with and without the connection
+    /// prelude), passes `php -l`: a helper defined twice fails here.
+    #[test]
+    fn every_assembled_script_lints() {
+        if !php_available() {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("php");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut checked = 0;
+        for entry in fs::read_dir(&dir).expect("php dir") {
+            let path = entry.expect("entry").path();
+            let name = path
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .to_string();
+            if !name.ends_with(".php") || name.starts_with('_') {
+                continue;
+            }
+            let script = fs::read_to_string(&path).expect("script");
+            for with_connect in [false, true] {
+                let file = temp.path().join(format!("{with_connect}-{name}"));
+                fs::write(&file, assemble(&script, with_connect)).expect("write");
+                let output = Command::new("php")
+                    .arg("-l")
+                    .arg(&file)
+                    .output()
+                    .expect("php -l");
+                assert!(
+                    output.status.success(),
+                    "{name} (with_connect={with_connect}): {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "only {checked} assembled scripts checked");
     }
 }

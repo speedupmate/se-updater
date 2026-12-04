@@ -204,7 +204,9 @@ make test
 make fmt
 ```
 
-Some tests run PHP (for example a fake `bin/magento`), so PHP 8.4 should be on the `PATH`.
+Some tests run PHP (for example a fake `bin/magento`), so PHP 8.4 with `pdo_mysql` should be on the `PATH`. `make ci` also runs `php -l` on every script in `php/`.
+
+The scripts that need no Magento bootstrap (DB probe, recurring runtime probe, message-queue executor) are tested against a real MySQL when `SE_UPDATER_TEST_DB_HOST` is set (a host or a unix socket path; also `SE_UPDATER_TEST_DB_PORT`, `_NAME` default `se_updater_test`, `_USER` default `root`, `_PASSWORD`). Each test uses its own table prefix and drops its tables. Without the variable these tests are skipped. GitHub CI provides a MySQL 8.0 service.
 
 The PHP that se-updater runs (DB probe, recurring planner and runtime probe, bridge and message-queue executors, selective module enable, cache maintenance) lives in `php/*.php` and is embedded in the binary. `src/php.rs` runs every script the same way: the script goes to PHP's stdin, JSON payloads go to short-lived files under `var/se-updater/tmp/` (path in `<NAME>_FILE`), and nothing large travels through argv or the environment. `se-updater doctor` reports payload files left behind by an interrupted run.
 

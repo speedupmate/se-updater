@@ -455,4 +455,50 @@ mod tests {
             }],
         }
     }
+
+    /// Runtime probe against a real MySQL (skipped without SE_UPDATER_TEST_DB_HOST).
+    #[test]
+    fn runtime_probe_reports_present_and_missing_tables() {
+        let Some(db) = crate::test_db::test_db() else {
+            return;
+        };
+        let mut fixture = db.fixture(false);
+        fixture.create_table(
+            "core_config_data",
+            "config_id INT AUTO_INCREMENT PRIMARY KEY, scope VARCHAR(8), scope_id INT, path VARCHAR(255), value TEXT",
+        );
+        fixture.exec(&["INSERT INTO {p}core_config_data (scope, scope_id, path, value) VALUES ('default', 0, 'web/secure/use_in_frontend', '1')"]);
+        let inputs = RuntimeKeyInputs {
+            profile_payload_hash: "profiles".to_string(),
+            config_inputs_hash: "config".to_string(),
+            planner_contract_hash: "contract".to_string(),
+        };
+
+        let state = read_recurring_runtime_state(&fixture.root(), &inputs).expect("runtime probe");
+
+        let section = |state: &RecurringRuntimeState, name: &str| {
+            state
+                .sections
+                .iter()
+                .find(|section| section.name == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("section {name}"))
+        };
+        let config = section(&state, "core_config_data");
+        assert!(!config.missing);
+        assert_eq!(config.rows, 1);
+        assert!(
+            section(&state, "theme").missing,
+            "absent tables are reported missing"
+        );
+        // Compare sections, not the whole key: information_schema sections cover the whole
+        // database, which other tests change in parallel.
+        let again = read_recurring_runtime_state(&fixture.root(), &inputs).expect("runtime probe");
+        assert_eq!(section(&again, "core_config_data").sha256, config.sha256);
+        fixture.exec(&["UPDATE {p}core_config_data SET value = '0'"]);
+        let changed =
+            read_recurring_runtime_state(&fixture.root(), &inputs).expect("runtime probe");
+        assert_ne!(section(&changed, "core_config_data").sha256, config.sha256);
+        assert_ne!(changed.hash, state.hash, "a config change changes the key");
+    }
 }

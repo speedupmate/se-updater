@@ -346,4 +346,51 @@ mod tests {
         });
         handler
     }
+
+    /// Message-queue executor against a real MySQL (skipped without SE_UPDATER_TEST_DB_HOST):
+    /// inserts the poison-pill version, then updates it.
+    #[test]
+    fn message_queue_executor_writes_poison_pill_version() {
+        let Some(db) = crate::test_db::test_db() else {
+            return;
+        };
+        let mut fixture = db.fixture(false);
+        fixture.create_table("queue_poison_pill", "version VARCHAR(255) NOT NULL");
+        let handler: RecurringHandler = serde_json::from_value(serde_json::json!({
+            "module": "Magento_MessageQueue",
+            "kind": "schema",
+            "class_name": "Magento\\MessageQueue\\Setup\\Recurring",
+            "path": "vendor/magento/module-message-queue/Setup/Recurring.php",
+            "action": "requires_native",
+            "predicate": null,
+            "reason": "test",
+            "profile": {
+                "name": "magento-message-queue",
+                "path": "profiles/builtin/recurring/test.json",
+                "mode": "message_queue_poison_pill_sql"
+            }
+        }))
+        .expect("handler");
+        let plan = RecurringPlan {
+            schema_version: crate::recurring::RECURRING_PLAN_SCHEMA_VERSION,
+            captured_at_unix: 0,
+            enabled_modules: 1,
+            handlers: vec![handler],
+            summary: Default::default(),
+        };
+
+        let result = execute_recurring_handlers(&fixture.root(), &plan).expect("executor");
+        assert_eq!(result.executed.len(), 1);
+        let first = fixture.query_json(&[], Some("SELECT version FROM {p}queue_poison_pill"));
+        assert_eq!(first.as_array().map(Vec::len), Some(1));
+
+        execute_recurring_handlers(&fixture.root(), &plan).expect("executor");
+        let second = fixture.query_json(&[], Some("SELECT version FROM {p}queue_poison_pill"));
+        assert_eq!(
+            second.as_array().map(Vec::len),
+            Some(1),
+            "updated, not inserted again"
+        );
+        assert_ne!(first[0]["version"], second[0]["version"]);
+    }
 }

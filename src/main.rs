@@ -1,6 +1,7 @@
 mod changed_plan;
 mod cleanup;
 mod composer_lock;
+mod config_files;
 mod db;
 mod decision;
 mod doctor;
@@ -774,7 +775,7 @@ fn try_fast_path(
                 gathered.recurring_gate.plan.clone(),
                 gathered.recurring_gate.runtime_state.clone(),
             ) {
-                let (lock_baseline, config_baseline) = capture_baselines(root, &gathered.manifest);
+                let baselines = capture_baselines(root, &gathered.manifest);
                 record_state(
                     root,
                     report,
@@ -785,7 +786,7 @@ fn try_fast_path(
                         runtime_state,
                         gathered.state.as_ref(),
                     )
-                    .with_baselines(lock_baseline, config_baseline),
+                    .with_baselines(baselines),
                 );
             }
             report.outcome.kind = OutcomeKind::Skipped;
@@ -861,7 +862,7 @@ fn run_native_path(
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
     if let Some(successful_manifest) = successful_manifest {
-        let (lock_baseline, config_baseline) = capture_baselines(root, &successful_manifest);
+        let baselines = capture_baselines(root, &successful_manifest);
         record_state(
             root,
             report,
@@ -871,7 +872,7 @@ fn run_native_path(
                 native_output,
                 previous_state,
             )
-            .with_baselines(lock_baseline, config_baseline),
+            .with_baselines(baselines),
         );
     }
 
@@ -898,19 +899,14 @@ fn print_gathered(gathered: &Gathered, explain: bool) {
     }
 }
 
-/// Baselines recorded with every successful state. A failure to read them only means a later
-/// composer.lock change cannot be explained and runs native.
-fn capture_baselines(
-    root: &Path,
-    manifest: &Manifest,
-) -> (
-    Option<composer_lock::ComposerLockSnapshot>,
-    Option<std::collections::BTreeMap<String, String>>,
-) {
-    (
-        composer_lock::read_lock_snapshot(root).ok().flatten(),
-        recurring_runtime::recurring_config_inputs(root, manifest).ok(),
-    )
+/// Baselines recorded with every successful state. A failure to read one only means a later
+/// change of that input cannot be explained and runs native.
+fn capture_baselines(root: &Path, manifest: &Manifest) -> state::Baselines {
+    state::Baselines {
+        composer_lock: composer_lock::read_lock_snapshot(root).ok().flatten(),
+        config_inputs: recurring_runtime::recurring_config_inputs(root, manifest).ok(),
+        config_files: config_files::read_config_files_snapshot(root).ok(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1007,7 +1003,7 @@ fn run_selective_metadata_path(
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
     if let Some(successful_manifest) = successful_manifest {
-        let (lock_baseline, config_baseline) = capture_baselines(root, &successful_manifest);
+        let baselines = capture_baselines(root, &successful_manifest);
         record_state(
             root,
             report,
@@ -1019,7 +1015,7 @@ fn run_selective_metadata_path(
                 runtime_state,
                 previous_state,
             )
-            .with_baselines(lock_baseline, config_baseline),
+            .with_baselines(baselines),
         );
     }
 
@@ -2697,6 +2693,7 @@ mod tests {
             last_success_recurring_runtime_state: Some(runtime),
             last_success_composer_lock: None,
             last_success_config_inputs: None,
+            last_success_config_files: None,
         }
     }
 

@@ -13,7 +13,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const STATE_SCHEMA_VERSION: u32 = 4;
+pub const STATE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -37,6 +37,10 @@ pub struct State {
     /// Per-file recurring config inputs at the last success, for attributing changes to packages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_success_config_inputs: Option<BTreeMap<String, String>>,
+    /// Per-key digests of config.php and env.php (schema 5). Lets a later run explain which
+    /// keys changed; absent means a config file change cannot be explained and runs native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_config_files: Option<crate::config_files::ConfigFilesSnapshot>,
 }
 
 impl State {
@@ -54,6 +58,7 @@ impl State {
             last_success_recurring_runtime_state: None,
             last_success_composer_lock: None,
             last_success_config_inputs: None,
+            last_success_config_files: None,
         }
     }
 
@@ -87,6 +92,7 @@ impl State {
             last_success_recurring_runtime_state: None,
             last_success_composer_lock: None,
             last_success_config_inputs: None,
+            last_success_config_files: None,
         }
     }
 
@@ -113,6 +119,7 @@ impl State {
             last_success_recurring_runtime_state: Some(recurring_runtime_state),
             last_success_composer_lock: None,
             last_success_config_inputs: None,
+            last_success_config_files: None,
         }
     }
 
@@ -132,13 +139,10 @@ impl State {
     }
 
     /// Records the package and config-input baselines a later run needs to explain changes.
-    pub fn with_baselines(
-        mut self,
-        composer_lock: Option<ComposerLockSnapshot>,
-        config_inputs: Option<BTreeMap<String, String>>,
-    ) -> Self {
-        self.last_success_composer_lock = composer_lock;
-        self.last_success_config_inputs = config_inputs;
+    pub fn with_baselines(mut self, baselines: Baselines) -> Self {
+        self.last_success_composer_lock = baselines.composer_lock;
+        self.last_success_config_inputs = baselines.config_inputs;
+        self.last_success_config_files = baselines.config_files;
         self
     }
 
@@ -167,6 +171,15 @@ impl State {
     }
 }
 
+/// Inputs recorded with every trusted state so a later run can explain a change instead of
+/// treating it as global. A missing baseline only means that change runs native.
+#[derive(Debug, Clone, Default)]
+pub struct Baselines {
+    pub composer_lock: Option<ComposerLockSnapshot>,
+    pub config_inputs: Option<BTreeMap<String, String>>,
+    pub config_files: Option<crate::config_files::ConfigFilesSnapshot>,
+}
+
 pub fn state_path(root: &Path) -> PathBuf {
     root.join("var/se-updater/state.json")
 }
@@ -190,8 +203,11 @@ pub fn load_state(root: &Path) -> Result<Option<State>> {
 }
 
 pub fn write_state(root: &Path, state: &State) -> Result<()> {
-    write_json_atomic(&state_path(root), state)
+    write_json_atomic_with_mode(&state_path(root), state, Some(STATE_FILE_MODE))
 }
+
+/// state.json carries digests of env.php values; keep it from other users.
+const STATE_FILE_MODE: u32 = 0o640;
 
 pub fn write_last_decision<T: Serialize>(root: &Path, decision: &T) -> Result<()> {
     write_json_atomic(&last_decision_path(root), decision)
@@ -265,12 +281,24 @@ fn read_history_file(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_json_atomic_with_mode(path, value, None)
+}
+
+fn write_json_atomic_with_mode<T: Serialize>(
+    path: &Path,
+    value: &T,
+    mode: Option<u32>,
+) -> Result<()> {
     let dir = path.parent().expect("json path has parent");
     fs::create_dir_all(dir).with_path(dir)?;
 
     let temp_path = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value)?;
     fs::write(&temp_path, bytes).with_path(&temp_path)?;
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(mode)).with_path(&temp_path)?;
+    }
     fs::rename(&temp_path, path).with_path(path)?;
     Ok(())
 }
@@ -478,5 +506,19 @@ mod tests {
             append_history_with_limit(root, &serde_json::json!({ "n": n }), 20).expect("append");
         }
         assert_eq!(numbers(10), vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn state_json_is_not_world_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        write_state(temp.path(), &State::new(manifest("m"), None)).expect("write state");
+
+        let mode = fs::metadata(state_path(temp.path()))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, STATE_FILE_MODE);
     }
 }

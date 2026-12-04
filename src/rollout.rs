@@ -88,22 +88,36 @@ pub fn summarize(entries: &[serde_json::Value], min_monitor_samples: usize) -> R
                 .map(|value| value.is_null())
                 .unwrap_or(true);
 
-        match action {
-            Some("skip") => summary.enforced_skips += 1,
-            Some("native_fallback") if selective_executed => summary.selective_executions += 1,
-            Some("native_fallback") => summary.native_fallbacks += 1,
-            Some("monitor_only") => {
-                summary.monitor_samples += 1;
-                match would_action {
-                    Some("skip") => summary.monitor_would_skip += 1,
-                    Some("native_fallback") => summary.monitor_would_native_fallback += 1,
-                    _ => {}
-                }
-                if has_report_error(entry, decision) {
-                    summary.monitor_with_errors += 1;
-                }
+        // Schema 5 records what ran; older entries are inferred from the decision.
+        let outcome_kind = entry
+            .get("outcome")
+            .and_then(|outcome| outcome.get("kind"))
+            .and_then(|value| value.as_str());
+
+        match (action, outcome_kind) {
+            (Some("monitor_only"), _) => {}
+            (_, Some("skipped")) => summary.enforced_skips += 1,
+            (_, Some("selective")) => summary.selective_executions += 1,
+            (_, Some("native" | "native_failed")) => summary.native_fallbacks += 1,
+            (_, Some(_)) => {}
+            (Some("skip"), None) => summary.enforced_skips += 1,
+            (Some("native_fallback"), None) if selective_executed => {
+                summary.selective_executions += 1
             }
+            (Some("native_fallback"), None) => summary.native_fallbacks += 1,
             _ => {}
+        }
+
+        if action == Some("monitor_only") {
+            summary.monitor_samples += 1;
+            match would_action {
+                Some("skip") => summary.monitor_would_skip += 1,
+                Some("native_fallback") => summary.monitor_would_native_fallback += 1,
+                _ => {}
+            }
+            if has_report_error(entry, decision) {
+                summary.monitor_with_errors += 1;
+            }
         }
     }
 
@@ -207,6 +221,63 @@ mod tests {
     }
 
     #[test]
+    fn schema_5_outcome_is_used_directly() {
+        let entries = vec![
+            json!({"decision": {"action": "skip", "reason": "manifest_match"},
+                   "outcome": {"kind": "skipped", "planned": "skip", "fallbacks": [], "warnings": []}}),
+            json!({"decision": {"action": "native_fallback", "reason": "manifest_changed"},
+                   "outcome": {"kind": "selective", "planned": "selective", "fallbacks": [], "warnings": []}}),
+            // A planned skip that fell back: the decision says skip, the outcome says native.
+            json!({"decision": {"action": "skip", "reason": "manifest_match"},
+                   "outcome": {"kind": "native", "planned": "skip",
+                               "fallbacks": [{"stage": "skip_side_effects", "error": "x"}], "warnings": []}}),
+            json!({"decision": {"action": "native_fallback", "reason": "manifest_changed"},
+                   "outcome": {"kind": "native_failed", "planned": "native", "fallbacks": [], "warnings": []}}),
+            json!({"dry_run": true, "decision": {"action": "skip", "reason": "manifest_match"},
+                   "outcome": {"kind": "planned_only", "planned": "skip", "fallbacks": [], "warnings": []}}),
+        ];
+
+        let summary = summarize(&entries, 1);
+
+        assert_eq!(summary.enforced_skips, 1);
+        assert_eq!(summary.selective_executions, 1);
+        assert_eq!(summary.native_fallbacks, 2);
+        assert_eq!(summary.dry_runs, 1);
+    }
+
+    #[test]
+    fn mixed_schemas_count_old_entries_as_before() {
+        let old = vec![
+            json!({"decision": {"action": "skip", "reason": "manifest_match"}}),
+            json!({"decision": {"action": "native_fallback", "reason": "manifest_changed"},
+                   "selective_executor_result": {"strategy": "metadata_only_module_enable"},
+                   "selective_executor_error": null}),
+            json!({"decision": {"action": "native_fallback", "reason": "manifest_changed"}}),
+        ];
+        let old_summary = summarize(&old, 1);
+
+        let mut mixed = old.clone();
+        mixed.push(json!({"decision": {"action": "skip", "reason": "manifest_match"},
+                          "outcome": {"kind": "skipped", "planned": "skip", "fallbacks": [], "warnings": []}}));
+        let mixed_summary = summarize(&mixed, 1);
+
+        assert_eq!(
+            (
+                old_summary.enforced_skips,
+                old_summary.selective_executions,
+                old_summary.native_fallbacks
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(mixed_summary.enforced_skips, old_summary.enforced_skips + 1);
+        assert_eq!(
+            mixed_summary.selective_executions,
+            old_summary.selective_executions
+        );
+        assert_eq!(mixed_summary.native_fallbacks, old_summary.native_fallbacks);
+    }
+
+    #[test]
     fn failed_selective_attempt_counts_as_native_fallback() {
         let entries = vec![json!({
             "decision": {"action": "native_fallback", "reason": "manifest_changed"},
@@ -237,7 +308,7 @@ mod tests {
                         "missing_required_added": [], "missing_required_removed": []}
         }))
         .expect("decision");
-        let report = crate::report::RunReport::new(
+        let mut report = crate::report::RunReport::new(
             crate::report::Operation::Upgrade,
             false,
             false,
@@ -249,6 +320,8 @@ mod tests {
             decision,
             Default::default(),
         );
+        report.outcome.planned = crate::report::PlannedPath::Skip;
+        report.outcome.kind = crate::report::OutcomeKind::Skipped;
         let value = serde_json::to_value(&report).expect("report json");
 
         assert_eq!(
@@ -263,6 +336,7 @@ mod tests {
             "selective_executor_result",
             "state_updated",
             "allow_selective",
+            "outcome",
         ] {
             assert!(value.get(key).is_some(), "report is missing {key}");
         }

@@ -39,7 +39,7 @@ use recurring_profiles::{
 use recurring_runtime::{
     profile_payload_hash, read_recurring_runtime_state, RecurringRuntimeState, RuntimeKeyInputs,
 };
-use report::{Operation, RunMetrics, RunReport};
+use report::{FallbackStage, Operation, OutcomeKind, PlannedPath, RunMetrics, RunReport};
 use selective_executor::{
     execute_metadata_only_modules, metadata_only_module_names, synthesize_native_output,
 };
@@ -551,6 +551,9 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     report.recurring_plan_error = recurring_gate.error.clone();
     if let Some(error) = &recurring_gate.error {
         report.state_capture_error = Some(format!("recurring plan failed: {error}"));
+        report
+            .outcome
+            .fallback(FallbackStage::RecurringGate, error.clone());
     }
 
     if config.explain || config.dry_run {
@@ -567,10 +570,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     }
 
     if config.dry_run {
-        if setup_lock.is_some() {
-            persist_report(&root, &mut report, total_start)?;
-        }
-        if would_attempt_selective(
+        let (planned, message) = if would_attempt_selective(
             &config,
             &decision,
             state.as_ref(),
@@ -586,26 +586,44 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 .as_ref()
                 .and_then(metadata_only_module_names)
                 .unwrap_or_default();
-            println!(
-                "se-updater: dry-run would execute selective metadata-only setup path for module(s): {}",
-                modules.join(", ")
-            );
+            (
+                PlannedPath::Selective,
+                format!(
+                    "se-updater: dry-run would execute selective metadata-only setup path for module(s): {}",
+                    modules.join(", ")
+                ),
+            )
         } else if decision.action == DecisionAction::Skip {
             if report
                 .recurring_plan
                 .as_ref()
                 .is_some_and(has_handlers_to_execute)
             {
-                println!("se-updater: dry-run would execute recurring bridge handlers and skip native setup:upgrade");
+                (
+                    PlannedPath::Skip,
+                    "se-updater: dry-run would execute recurring bridge handlers and skip native setup:upgrade".to_string(),
+                )
             } else {
-                println!("se-updater: dry-run would skip native setup:upgrade");
+                (
+                    PlannedPath::Skip,
+                    "se-updater: dry-run would skip native setup:upgrade".to_string(),
+                )
             }
         } else {
-            println!(
-                "se-updater: dry-run would execute: {}",
-                native_upgrade.command_preview().join(" ")
-            );
+            (
+                PlannedPath::Native,
+                format!(
+                    "se-updater: dry-run would execute: {}",
+                    native_upgrade.command_preview().join(" ")
+                ),
+            )
+        };
+        report.outcome.kind = OutcomeKind::PlannedOnly;
+        report.outcome.planned = planned;
+        if setup_lock.is_some() {
+            persist_report(&root, &mut report, total_start)?;
         }
+        println!("{message}");
         return Ok(());
     }
 
@@ -616,6 +634,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         db_state.as_ref(),
         report.changed_plan.as_ref(),
     ) {
+        report.outcome.planned = PlannedPath::Selective;
         if let (Some(plan), Some(cached_output)) = (
             report.changed_plan.clone(),
             state
@@ -642,16 +661,21 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 report.selective_executor_error = Some(format!(
                     "selective metadata-only path failed; executing native setup:upgrade: {error}"
                 ));
+                report
+                    .outcome
+                    .fallback(FallbackStage::SelectiveExecutor, error.to_string());
             }
         } else {
-            report.selective_executor_error = Some(
-                "selective metadata-only path requires cached native output for requested generated-file mode"
-                    .to_string(),
-            );
+            let message = "selective metadata-only path requires cached native output for requested generated-file mode";
+            report.selective_executor_error = Some(message.to_string());
+            report
+                .outcome
+                .fallback(FallbackStage::CachedOutputMissing, message);
         }
     }
 
     if decision.action == DecisionAction::Skip {
+        report.outcome.planned = PlannedPath::Skip;
         if let Some(cached_output) = state
             .as_ref()
             .and_then(|state| state.native_output_for(config.keep_generated))
@@ -676,12 +700,10 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                             "recurring executor failed; executing native setup:upgrade: {error}"
                         ));
                         report.state_capture_error = report.recurring_executor_error.clone();
+                        report
+                            .outcome
+                            .fallback(FallbackStage::RecurringExecutor, error.to_string());
                     }
-                }
-                if report.recurring_executor_error.is_some() {
-                    report.native_executed = true;
-                } else {
-                    // Recurring handlers are now applied; continue with native-compatible skip side effects.
                 }
             }
             if report.recurring_executor_error.is_some() {
@@ -715,6 +737,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                             report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
                             report.state_updated = true;
                         }
+                        report.outcome.kind = OutcomeKind::Skipped;
                         persist_report(&root, &mut report, total_start)?;
                         if config.keep_generated {
                             replay_native_output(cached_output, config.color);
@@ -732,14 +755,18 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                         report.state_capture_error = Some(format!(
                             "skip side effects failed; executing native setup:upgrade: {error}"
                         ));
+                        report
+                            .outcome
+                            .fallback(FallbackStage::SkipSideEffects, error.to_string());
                     }
                 }
             }
         } else {
-            report.state_capture_error = Some(
-                "matching state does not contain cached native output for requested generated-file mode; executing native setup:upgrade to refresh output-compatible state"
-                    .to_string(),
-            );
+            let message = "matching state does not contain cached native output for requested generated-file mode; executing native setup:upgrade to refresh output-compatible state";
+            report.state_capture_error = Some(message.to_string());
+            report
+                .outcome
+                .fallback(FallbackStage::CachedOutputMissing, message);
         }
     }
 
@@ -755,11 +782,13 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 report.native_exit_code = Some(*code);
             }
             report.native_error = Some(error.to_string());
+            report.outcome.kind = OutcomeKind::NativeFailed;
             persist_report(&root, &mut report, total_start)?;
             return Err(error);
         }
     };
     report.native_exit_code = Some(0);
+    report.outcome.kind = OutcomeKind::Native;
 
     let post_manifest_start = Instant::now();
     let successful_manifest = build_manifest(&root)?;
@@ -773,6 +802,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                 "native setup:upgrade succeeded, but se-updater could not capture DB state: {error}"
             );
             eprintln!("warning: {message}");
+            report.outcome.warnings.push(message.clone());
             report.state_capture_error = Some(message);
             None
         }
@@ -979,7 +1009,7 @@ fn run_selective_metadata_path(
     )?;
     report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
     report.state_updated = true;
-    report.metrics.total_ms = Some(elapsed_ms(total_start));
+    report.outcome.kind = OutcomeKind::Selective;
 
     persist_report(root, report, total_start)?;
     if config.keep_generated {
@@ -1437,6 +1467,12 @@ fn print_history(root: &Path, command: HistoryCommand) -> Result<()> {
             .and_then(|value| value.as_u64())
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unknown".to_string());
+        let outcome = entry
+            .get("outcome")
+            .and_then(|outcome| outcome.get("kind"))
+            .and_then(|value| value.as_str())
+            .map(|kind| format!(" outcome={kind}"))
+            .unwrap_or_default();
         let generated_at = entry
             .get("generated_at_unix")
             .and_then(|value| value.as_u64())
@@ -1445,10 +1481,10 @@ fn print_history(root: &Path, command: HistoryCommand) -> Result<()> {
 
         match (would_action, would_reason) {
             (Some(would_action), Some(would_reason)) => println!(
-                "{generated_at} operation={operation} action={action} reason={reason} would_action={would_action} would_reason={would_reason} total_ms={total_ms}"
+                "{generated_at} operation={operation} action={action} reason={reason} would_action={would_action} would_reason={would_reason}{outcome} total_ms={total_ms}"
             ),
             _ => println!(
-                "{generated_at} operation={operation} action={action} reason={reason} total_ms={total_ms}"
+                "{generated_at} operation={operation} action={action} reason={reason}{outcome} total_ms={total_ms}"
             ),
         }
     }
@@ -1891,7 +1927,46 @@ mod tests {
 
         run_upgrade(root.clone(), upgrade_config(true, None)).expect("dry-run");
 
-        assert!(state::last_decision_path(&root).exists());
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(state::last_decision_path(&root)).expect("report"),
+        )
+        .expect("report json");
+        assert_eq!(report["outcome"]["kind"], serde_json::json!("planned_only"));
+        assert_eq!(report["outcome"]["planned"], serde_json::json!("native"));
+        assert_eq!(report["native_executed"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn successful_native_run_records_native_outcome() {
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let temp = minimal_root();
+        let root = temp.path().canonicalize().expect("canonical root");
+        let mut config = upgrade_config(false, None);
+        config.force_native = true;
+
+        run_upgrade(root.clone(), config).expect("native run");
+
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(state::last_decision_path(&root)).expect("report"),
+        )
+        .expect("report json");
+        assert_eq!(report["outcome"]["kind"], serde_json::json!("native"));
+        assert_eq!(report["outcome"]["planned"], serde_json::json!("native"));
+        assert_eq!(report["native_executed"], serde_json::json!(true));
+        // No database in the temp root: the post-native DB capture is a recorded warning.
+        assert_eq!(
+            report["outcome"]["warnings"].as_array().map(Vec::len),
+            Some(1),
+            "{}",
+            report["outcome"]
+        );
     }
 
     #[test]
@@ -1985,6 +2060,12 @@ mod tests {
         )
         .expect("report json");
         assert_eq!(report["native_exit_code"], serde_json::json!(3));
+        assert_eq!(report["schema_version"], serde_json::json!(5));
+        assert_eq!(report["native_executed"], serde_json::json!(true));
+        assert_eq!(
+            report["outcome"]["kind"],
+            serde_json::json!("native_failed")
+        );
         assert_eq!(report["state_updated"], serde_json::json!(false));
     }
 

@@ -404,6 +404,9 @@ target/release/se-updater --root /var/www/application prime --explain
 var/se-updater/locks/setup-upgrade.lock
 ```
 
+- A real `upgrade` or `prime` waits for the lock. After one second it prints `se-updater: waiting for lock …` on stderr. With `--lock-timeout <seconds>` it gives up after that long and exits 1 without doing any work; without it, it waits until the lock is released.
+- `--dry-run` never waits. If another run holds the lock, it still computes and prints the decision, says a run is in progress, and does not write `last-decision.json` or `history.jsonl`.
+
 ## Failure Behavior
 
 Safe failure behavior is intentional:

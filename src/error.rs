@@ -81,6 +81,9 @@ pub enum Error {
 
     #[error("native command failed with exit code {0}")]
     NativeExit(i32),
+
+    #[error("timed out after {seconds}s waiting for lock {path}")]
+    LockTimeout { path: PathBuf, seconds: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

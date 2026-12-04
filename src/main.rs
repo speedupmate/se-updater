@@ -137,6 +137,11 @@ struct UpgradeCommand {
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     allow_selective: bool,
 
+    /// Give up (exit 1, no work done) after waiting this many seconds for another
+    /// se-updater run to release the lock. Default: wait until it is released.
+    #[arg(long, value_name = "SECONDS")]
+    lock_timeout: Option<u64>,
+
     #[arg(last = true)]
     native_args: Vec<String>,
 }
@@ -145,6 +150,11 @@ struct UpgradeCommand {
 struct PrimeCommand {
     #[arg(long)]
     keep_generated: bool,
+
+    /// Give up (exit 1, no work done) after waiting this many seconds for another
+    /// se-updater run to release the lock. Default: wait until it is released.
+    #[arg(long, value_name = "SECONDS")]
+    lock_timeout: Option<u64>,
 
     #[arg(long)]
     explain: bool,
@@ -207,6 +217,7 @@ struct RunConfig {
     explain: bool,
     dry_run: bool,
     allow_selective: bool,
+    lock_timeout: Option<u64>,
     native_args: Vec<String>,
 }
 
@@ -222,6 +233,7 @@ fn prime_run_config(command: PrimeCommand, color: bool) -> RunConfig {
         explain: command.explain,
         dry_run: command.dry_run,
         allow_selective: false,
+        lock_timeout: command.lock_timeout,
         native_args: command.native_args,
     }
 }
@@ -326,6 +338,7 @@ fn run() -> Result<()> {
                 explain: command.explain,
                 dry_run: command.dry_run,
                 allow_selective: command.allow_selective,
+                lock_timeout: command.lock_timeout,
                 native_args: command.native_args,
             },
         )?,
@@ -413,9 +426,25 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     let mut metrics = RunMetrics::default();
 
     let lock_start = Instant::now();
-    let setup_lock = SetupLock::acquire(&root)?;
+    // A dry run only reads, so it never waits: when another run holds the lock it still
+    // computes and prints the decision, but writes no report.
+    let setup_lock = if config.dry_run {
+        SetupLock::try_acquire(&root)?
+    } else {
+        Some(SetupLock::acquire_with(
+            &root,
+            config.lock_timeout.map(std::time::Duration::from_secs),
+            |path| eprintln!("se-updater: waiting for lock {}", normalize_path(path)),
+        )?)
+    };
     metrics.lock_wait_ms = Some(elapsed_ms(lock_start));
-    let lock_path = Some(normalize_path(setup_lock.path()));
+    if setup_lock.is_none() {
+        eprintln!(
+            "se-updater: another se-updater run is in progress ({}); dry-run decision computed without the lock and not recorded",
+            normalize_path(&lock::lock_path(&root))
+        );
+    }
+    let lock_path = setup_lock.as_ref().map(|lock| normalize_path(lock.path()));
 
     let manifest_start = Instant::now();
     let manifest = build_manifest(&root)?;
@@ -538,7 +567,9 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     }
 
     if config.dry_run {
-        persist_report(&root, &mut report, total_start)?;
+        if setup_lock.is_some() {
+            persist_report(&root, &mut report, total_start)?;
+        }
         if would_attempt_selective(
             &config,
             &decision,
@@ -1636,6 +1667,7 @@ mod tests {
         let config = prime_run_config(
             PrimeCommand {
                 keep_generated: true,
+                lock_timeout: None,
                 explain: false,
                 dry_run: false,
                 native_args: Vec::new(),
@@ -1807,6 +1839,76 @@ mod tests {
         assert_eq!(skip.reason, DecisionReason::ManifestChangeExplained);
     }
 
+    fn minimal_root() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        write(
+            root,
+            "app/etc/config.php",
+            "<?php return ['modules' => []];\n",
+        );
+        write(root, "app/etc/env.php", "<?php return [];\n");
+        write(root, "composer.lock", "{}\n");
+        write(root, "bin/magento", "<?php exit(0);\n");
+        temp
+    }
+
+    fn upgrade_config(dry_run: bool, lock_timeout: Option<u64>) -> RunConfig {
+        RunConfig {
+            operation: Operation::Upgrade,
+            color: false,
+            keep_generated: true,
+            monitor: false,
+            force_native: false,
+            explain: false,
+            dry_run,
+            allow_selective: true,
+            lock_timeout,
+            native_args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dry_run_does_not_wait_for_a_held_lock() {
+        let temp = minimal_root();
+        let root = temp.path().canonicalize().expect("canonical root");
+        let _held = SetupLock::acquire(&root).expect("hold lock");
+
+        let start = std::time::Instant::now();
+        run_upgrade(root.clone(), upgrade_config(true, None)).expect("dry-run");
+
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        assert!(
+            !state::last_decision_path(&root).exists(),
+            "a contended dry-run must not write a report"
+        );
+    }
+
+    #[test]
+    fn uncontended_dry_run_still_writes_its_report() {
+        let temp = minimal_root();
+        let root = temp.path().canonicalize().expect("canonical root");
+
+        run_upgrade(root.clone(), upgrade_config(true, None)).expect("dry-run");
+
+        assert!(state::last_decision_path(&root).exists());
+    }
+
+    #[test]
+    fn real_run_gives_up_after_lock_timeout() {
+        let temp = minimal_root();
+        let root = temp.path().canonicalize().expect("canonical root");
+        let _held = SetupLock::acquire(&root).expect("hold lock");
+
+        let result = run_upgrade(root.clone(), upgrade_config(false, Some(1)));
+
+        assert!(
+            matches!(result, Err(Error::LockTimeout { seconds: 1, .. })),
+            "{result:?}"
+        );
+        assert!(!state::last_decision_path(&root).exists());
+    }
+
     #[test]
     fn exit_code_preserves_native_code() {
         assert_eq!(exit_code(&Error::NativeExit(3)), 3);
@@ -1867,6 +1969,7 @@ mod tests {
                 explain: false,
                 dry_run: false,
                 allow_selective: true,
+                lock_timeout: None,
                 native_args: Vec::new(),
             },
         );
@@ -1945,6 +2048,7 @@ mod tests {
                 explain: false,
                 dry_run: false,
                 allow_selective: true,
+                lock_timeout: None,
                 native_args: Vec::new(),
             }
         }

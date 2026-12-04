@@ -1,5 +1,5 @@
 use crate::error::{Error, IoContext, Result};
-use fs2::FileExt;
+use std::fs::TryLockError;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,7 +18,7 @@ impl SetupLock {
     pub fn acquire(root: &Path) -> Result<Self> {
         let path = lock_path(root);
         let file = open_lock_file(&path)?;
-        file.lock_exclusive().with_path(&path)?;
+        file.lock().with_path(&path)?;
 
         Ok(Self { file, path })
     }
@@ -36,10 +36,10 @@ impl SetupLock {
         let start = Instant::now();
         let mut on_wait = Some(on_wait);
         loop {
-            match file.try_lock_exclusive() {
+            match file.try_lock() {
                 Ok(()) => return Ok(Self { file, path }),
-                Err(error) if error.kind() == fs2::lock_contended_error().kind() => {}
-                Err(error) => return Err(error).with_path(&path),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(error)) => return Err(error).with_path(&path),
             }
             let waited = start.elapsed();
             if let Some(timeout) = timeout {
@@ -54,7 +54,7 @@ impl SetupLock {
                 if let Some(notify) = on_wait.take() {
                     notify(&path);
                     if timeout.is_none() {
-                        file.lock_exclusive().with_path(&path)?;
+                        file.lock().with_path(&path)?;
                         return Ok(Self { file, path });
                     }
                 }
@@ -68,10 +68,10 @@ impl SetupLock {
     pub fn try_acquire(root: &Path) -> Result<Option<Self>> {
         let path = lock_path(root);
         let file = open_lock_file(&path)?;
-        match file.try_lock_exclusive() {
+        match file.try_lock() {
             Ok(()) => Ok(Some(Self { file, path })),
-            Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
-            Err(error) => Err(error).with_path(&path),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error).with_path(&path),
         }
     }
 

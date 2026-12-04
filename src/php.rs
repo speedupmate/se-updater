@@ -65,7 +65,54 @@ pub fn run(root: &Path, run: PhpRun<'_>) -> io::Result<Output> {
 
     let output = spawn_with_script(command, source.as_bytes());
     drop(payload_files);
-    output
+    output.map(|mut output| {
+        output.stderr = strip_traces(&output.stderr, debug_enabled());
+        output
+    })
+}
+
+/// Separates a script's own trace (after this marker) from its error message.
+const TRACE_MARKER: &str = "--- se-updater trace ---";
+
+/// `SE_UPDATER_DEBUG=1` prints PHP stack traces to se-updater's stderr.
+pub fn debug_enabled() -> bool {
+    std::env::var_os("SE_UPDATER_DEBUG").is_some_and(|value| value == "1")
+}
+
+/// Removes stack traces from PHP's stderr, so they never reach error messages or reports:
+/// everything after `TRACE_MARKER`, PHP's own `Stack trace:` blocks and their `#N` frames.
+/// With `debug` the removed lines are printed to our stderr instead.
+fn strip_traces(stderr: &[u8], debug: bool) -> Vec<u8> {
+    let text = String::from_utf8_lossy(stderr);
+    let (message, marked_trace) = match text.find(TRACE_MARKER) {
+        Some(index) => (&text[..index], Some(&text[index..])),
+        None => (&text[..], None),
+    };
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for line in message.lines() {
+        let frame = line
+            .strip_prefix('#')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        if line.trim_start_matches("PHP ") == "Stack trace:" || frame {
+            removed.push(line);
+        } else {
+            kept.push(line);
+        }
+    }
+    if debug {
+        for line in removed {
+            eprintln!("{line}");
+        }
+        if let Some(trace) = marked_trace {
+            eprint!("{trace}");
+        }
+    }
+    let mut stripped = kept.join("\n");
+    if !stripped.is_empty() {
+        stripped.push('\n');
+    }
+    stripped.into_bytes()
 }
 
 /// Spawns `command`, writes `script` to its stdin and always waits for it. When PHP stops
@@ -234,5 +281,47 @@ mod tests {
 
         assert_eq!(output.status.code(), Some(3));
         assert!(String::from_utf8_lossy(&output.stderr).contains("cannot start"));
+    }
+
+    #[test]
+    fn traces_are_removed_from_stderr() {
+        let script_error = "bridge failed: RuntimeException: boom (/x.php:3)\n--- se-updater trace ---\n#0 /x.php(3): f()\n#1 {main}\n";
+        assert_eq!(
+            String::from_utf8(strip_traces(script_error.as_bytes(), false)).expect("utf8"),
+            "bridge failed: RuntimeException: boom (/x.php:3)\n"
+        );
+
+        let fatal = "PHP Fatal error:  Uncaught Exception: boom in /x.php:3\nStack trace:\n#0 {main}\n  thrown in /x.php on line 3\n";
+        let stripped = String::from_utf8(strip_traces(fatal.as_bytes(), false)).expect("utf8");
+        assert!(!stripped.contains("Stack trace"), "{stripped}");
+        assert!(!stripped.contains("#0"), "{stripped}");
+        assert!(stripped.contains("Uncaught Exception: boom"));
+        assert!(stripped.contains("thrown in /x.php on line 3"));
+    }
+
+    #[test]
+    fn uncaught_php_exception_reaches_us_without_trace() {
+        if !php_available() {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output = run(
+            temp.path(),
+            PhpRun {
+                script: "<?php function f() { throw new RuntimeException('boom'); } f();",
+                with_connect: false,
+                display_errors_stderr: true,
+                env: &[],
+                payloads: &[],
+            },
+        )
+        .expect("php runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("boom"), "{stderr}");
+        assert!(
+            !stderr.contains("Stack trace") && !stderr.contains("#0"),
+            "{stderr}"
+        );
     }
 }

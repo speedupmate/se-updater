@@ -60,5 +60,11 @@ try {
         'module_order' => array_values($moduleOrder),
     ], JSON_THROW_ON_ERROR);
 } catch (Throwable $e) {
-    se_updater_fail($e->getMessage() . "\n" . $e->getTraceAsString(), 30);
+    // Class, message and location; the trace only with SE_UPDATER_DEBUG=1, after a marker that
+    // se-updater splits off and prints to its stderr without storing it.
+    $message = get_class($e) . ': ' . $e->getMessage() . ' (' . $e->getFile() . ':' . $e->getLine() . ')';
+    if (getenv('SE_UPDATER_DEBUG') === '1') {
+        $message .= "\n--- se-updater trace ---\n" . $e->getTraceAsString();
+    }
+    se_updater_fail($message, 30);
 }

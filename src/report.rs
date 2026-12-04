@@ -128,7 +128,46 @@ pub struct RunReport {
     pub metrics: RunMetrics,
 }
 
+/// Longest error text stored in a report; longer text is cut with a marker.
+pub const MAX_ERROR_TEXT: usize = 4096;
+
+fn cap(text: &mut String) {
+    if text.len() <= MAX_ERROR_TEXT {
+        return;
+    }
+    let mut end = MAX_ERROR_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!(" [... {cut} bytes truncated]"));
+}
+
 impl RunReport {
+    /// Caps every stored error text (error fields, fallbacks, warnings) at MAX_ERROR_TEXT.
+    pub fn cap_error_text(&mut self) {
+        for field in [
+            &mut self.state_load_error,
+            &mut self.native_error,
+            &mut self.state_capture_error,
+            &mut self.recurring_plan_error,
+            &mut self.recurring_executor_error,
+            &mut self.selective_executor_error,
+            &mut self.decision.db_error,
+        ] {
+            if let Some(text) = field.as_mut() {
+                cap(text);
+            }
+        }
+        for fallback in &mut self.outcome.fallbacks {
+            cap(&mut fallback.error);
+        }
+        for warning in &mut self.outcome.warnings {
+            cap(warning);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         operation: Operation,
@@ -180,5 +219,22 @@ impl RunReport {
             decision,
             metrics,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_error_text_is_capped() {
+        let mut text = "é".repeat(3000);
+        cap(&mut text);
+        assert!(text.len() < MAX_ERROR_TEXT + 40, "{}", text.len());
+        assert!(text.ends_with("bytes truncated]"));
+
+        let mut short = "short".to_string();
+        cap(&mut short);
+        assert_eq!(short, "short");
     }
 }

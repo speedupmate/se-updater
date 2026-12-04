@@ -442,6 +442,10 @@ Safe failure behavior is intentional:
 - Native Magento failed: se-updater exits with Magento's exit code and `state.json` is left unchanged.
 - Bookkeeping failed after the work was done (native succeeded, or a skip or selective run completed its side effects): rebuilding the manifest, probing the DB, writing `state.json` or writing the run report prints `warning: …` on stderr, is recorded in `outcome.warnings` where possible, and the run still exits 0. An unwritten `state.json` keeps the previous trusted state, so the next run decides against it (it either still matches or goes native).
 
+### Error text and debugging
+
+Errors from embedded PHP scripts are reported as `ExceptionClass: message (file:line)`. Stack traces, including PHP's own `Stack trace:` blocks, are never printed or stored by default; `SE_UPDATER_DEBUG=1` prints them to stderr (they are still not stored). Error text stored in a run report (error fields, fallbacks, warnings) is capped at 4 KB with a truncation marker.
+
 ## Command Reference
 
 | Command | Purpose |

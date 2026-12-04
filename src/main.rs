@@ -1193,6 +1193,7 @@ fn record_state(root: &Path, report: &mut RunReport, state: State) {
 /// Writes last-decision.json and appends to history.jsonl. Never fails the run.
 fn finish_report(root: &Path, report: &mut RunReport, total_start: Instant) {
     report.metrics.total_ms = Some(elapsed_ms(total_start));
+    report.cap_error_text();
     if let Err(error) = write_last_decision(root, report) {
         warn(
             report,

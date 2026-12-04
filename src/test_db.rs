@@ -124,9 +124,11 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // Reverse creation order, so a table is dropped before the tables it references.
         let drops = self
             .created
             .iter()
+            .rev()
             .map(|name| format!("DROP TABLE IF EXISTS {{p}}{name}"))
             .collect::<Vec<_>>();
         let drops = drops.iter().map(String::as_str).collect::<Vec<_>>();

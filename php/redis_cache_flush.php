@@ -83,14 +83,16 @@ function se_updater_unlink_keys(Redis $redis, array $keys): void {
         return;
     }
     foreach (array_chunk($keys, 500) as $chunk) {
-        if (method_exists($redis, 'unlink')) {
-            @$redis->unlink($chunk);
-        } else {
-            @$redis->del($chunk);
+        // Returns the number of keys removed (0 for keys already gone) or false on error.
+        $removed = method_exists($redis, 'unlink') ? @$redis->unlink($chunk) : @$redis->del($chunk);
+        if ($removed === false) {
+            // Any failure exit makes se-updater complete the clean through Magento's cache manager.
+            se_updater_fail('page cache key delete failed: ' . (string)$redis->getLastError());
         }
     }
 }
 
+// --- main (everything above is helpers; tests load only the helpers) ---
 if (!extension_loaded('redis') || !class_exists('Redis')) {
     se_updater_unsupported('php redis extension is unavailable');
 }

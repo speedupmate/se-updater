@@ -584,4 +584,53 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn redis_fast_path_fails_when_a_page_cache_delete_fails() {
+        let redis_loaded = std::process::Command::new("php")
+            .args(["-r", "exit(extension_loaded('redis') ? 0 : 1);"])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !redis_loaded {
+            eprintln!("skipping: php redis extension is not available");
+            return;
+        }
+        let helpers = REDIS_CACHE_FLUSH_PHP
+            .split("// --- main")
+            .next()
+            .expect("helpers");
+        let script = format!(
+            "{helpers}\n\
+             class FailingRedis extends Redis {{\n\
+                 public function __construct() {{}}\n\
+                 public function unlink(array|string $key, string ...$other_keys): Redis|int|false {{ return false; }}\n\
+                 public function getLastError(): ?string {{ return 'READONLY'; }}\n\
+             }}\n\
+             se_updater_unlink_keys(new FailingRedis(), ['zc:k:a']);\n\
+             echo 'not reached';\n"
+        );
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        let output = crate::php::run(
+            temp.path(),
+            crate::php::PhpRun {
+                script: &script,
+                with_connect: false,
+                display_errors_stderr: true,
+                env: &[],
+                payloads: &[],
+            },
+        )
+        .expect("php runs");
+
+        assert_eq!(
+            output.status.code(),
+            Some(21),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("page cache key delete failed: READONLY"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("not reached"));
+    }
 }

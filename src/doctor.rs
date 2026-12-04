@@ -16,6 +16,7 @@ pub struct DoctorReport {
     pub state: DoctorCheck,
     pub lock: DoctorCheck,
     pub runtime_writable: DoctorCheck,
+    pub php_payloads: DoctorCheck,
     pub manifest_hash: Option<String>,
     pub db_hash: Option<String>,
     pub state_manifest_hash: Option<String>,
@@ -119,6 +120,7 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
     };
 
     let runtime_writable = check_runtime_writable(root, &mut issues);
+    let php_payloads = check_php_payloads(root, &mut issues);
     let ok = issues.is_empty();
 
     DoctorReport {
@@ -129,11 +131,47 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
         state,
         lock,
         runtime_writable,
+        php_payloads,
         manifest_hash,
         db_hash,
         state_manifest_hash,
         state_db_hash,
         issues,
+    }
+}
+
+/// Payload files older than this are left over from a crashed run, not from a running one.
+const STALE_PAYLOAD_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn check_php_payloads(root: &Path, issues: &mut Vec<String>) -> DoctorCheck {
+    let dir = crate::php::tmp_dir(root);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return DoctorCheck::ok("no PHP payload files");
+    };
+    let stale = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("payload-"))
+        .filter(|entry| {
+            entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= STALE_PAYLOAD_AGE)
+        })
+        .count();
+    if stale == 0 {
+        DoctorCheck::ok("no stale PHP payload files")
+    } else {
+        let message = format!(
+            "{stale} stale PHP payload file(s) in {} (left by an interrupted run; safe to delete)",
+            dir.display()
+        );
+        issues.push(message.clone());
+        DoctorCheck {
+            ok: false,
+            detail: message,
+        }
     }
 }
 

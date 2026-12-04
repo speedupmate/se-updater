@@ -197,10 +197,33 @@ pub fn write_last_decision<T: Serialize>(root: &Path, decision: &T) -> Result<()
     write_json_atomic(&last_decision_path(root), decision)
 }
 
+/// `history.jsonl` is rotated to `history.jsonl.1` when it reaches this size before an append.
+const HISTORY_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+pub fn rotated_history_path(root: &Path) -> PathBuf {
+    root.join("var/se-updater/history.jsonl.1")
+}
+
 pub fn append_history<T: Serialize>(root: &Path, report: &T) -> Result<()> {
+    append_history_with_limit(root, report, HISTORY_ROTATE_BYTES)
+}
+
+fn append_history_with_limit<T: Serialize>(root: &Path, report: &T, rotate_at: u64) -> Result<()> {
     let path = history_path(root);
     let dir = path.parent().expect("history path has parent");
     fs::create_dir_all(dir).with_path(dir)?;
+
+    if fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= rotate_at) {
+        let rotated = rotated_history_path(root);
+        // Losing rotation only means a larger file; never fail the run over it.
+        if let Err(error) = fs::rename(&path, &rotated) {
+            eprintln!(
+                "warning: could not rotate {} to {}: {error}",
+                path.display(),
+                rotated.display()
+            );
+        }
+    }
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -212,13 +235,24 @@ pub fn append_history<T: Serialize>(root: &Path, report: &T) -> Result<()> {
     Ok(())
 }
 
+/// The last `limit` history entries, oldest first. Reads `history.jsonl.1` too when the
+/// current file holds fewer than `limit` entries.
 pub fn read_history(root: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
-    let path = history_path(root);
-    if !path.is_file() {
+    let mut entries = read_history_file(&history_path(root), limit)?;
+    if entries.len() < limit {
+        let mut older = read_history_file(&rotated_history_path(root), limit - entries.len())?;
+        older.append(&mut entries);
+        entries = older;
+    }
+    Ok(entries)
+}
+
+fn read_history_file(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>> {
+    if limit == 0 || !path.is_file() {
         return Ok(Vec::new());
     }
 
-    let text = fs::read_to_string(&path).with_path(&path)?;
+    let text = fs::read_to_string(path).with_path(path)?;
     let mut entries = text
         .lines()
         .rev()
@@ -412,5 +446,37 @@ mod tests {
             },
             sections: Vec::new(),
         }
+    }
+
+    #[test]
+    fn history_rotates_and_reads_across_both_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        for n in 0..3 {
+            append_history_with_limit(root, &serde_json::json!({ "n": n }), 20).expect("append");
+        }
+        // Each line is 8 bytes: rotation happens before the 4th append (24 >= 20).
+        append_history_with_limit(root, &serde_json::json!({ "n": 3 }), 20).expect("append");
+
+        assert!(rotated_history_path(root).is_file());
+        let current = fs::read_to_string(history_path(root)).expect("current");
+        assert_eq!(current, "{\"n\":3}\n");
+
+        let numbers = |limit| {
+            read_history(root, limit)
+                .expect("read")
+                .iter()
+                .map(|entry| entry["n"].as_i64().expect("n"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(1), vec![3]);
+        assert_eq!(numbers(3), vec![1, 2, 3]);
+        assert_eq!(numbers(10), vec![0, 1, 2, 3]);
+
+        // A second rotation replaces the old .1 file.
+        for n in 4..7 {
+            append_history_with_limit(root, &serde_json::json!({ "n": n }), 20).expect("append");
+        }
+        assert_eq!(numbers(10), vec![3, 4, 5, 6]);
     }
 }

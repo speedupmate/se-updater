@@ -6,6 +6,16 @@ use std::path::Path;
 pub const RECURRING_PLAN_SCHEMA_VERSION: u32 = 1;
 
 pub(crate) const RECURRING_PLAN_PHP: &str = include_str!("../php/recurring_plan.php");
+/// PDO-only predicates, tested against MySQL fixtures; assembled in front of the planner.
+pub(crate) const RECURRING_PREDICATES_PHP: &str = include_str!("../php/recurring_predicates.php");
+
+/// The planner as PHP runs it: the predicates file, then the planner body.
+pub(crate) fn planner_script() -> String {
+    let body = RECURRING_PLAN_PHP
+        .strip_prefix("<?php")
+        .unwrap_or(RECURRING_PLAN_PHP);
+    format!("{RECURRING_PREDICATES_PHP}\n{body}")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecurringPlan {
@@ -125,7 +135,7 @@ pub fn build_recurring_plan_with_profile_payload(
     let output = crate::php::run(
         root,
         crate::php::PhpRun {
-            script: RECURRING_PLAN_PHP,
+            script: &planner_script(),
             with_connect: true,
             display_errors_stderr: true,
             env: &[("SE_UPDATER_ROOT", &root.to_string_lossy())],

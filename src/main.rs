@@ -11,6 +11,8 @@ mod manifest;
 mod native;
 mod php;
 mod plan;
+#[cfg(test)]
+mod predicate_tests;
 mod recurring;
 mod recurring_executor;
 mod recurring_profiles;

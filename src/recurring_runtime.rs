@@ -117,7 +117,7 @@ pub fn planner_contract_hash() -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\0");
-    hasher.update(crate::recurring::RECURRING_PLAN_PHP.as_bytes());
+    hasher.update(crate::recurring::planner_script().as_bytes());
     hasher.update(b"\0");
     hasher.update(RECURRING_RUNTIME_PHP.as_bytes());
     hasher.update(b"\0");

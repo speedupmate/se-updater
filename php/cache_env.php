@@ -8,4 +8,6 @@ $env = require $envPath;
 echo json_encode([
     'redis_extension_loaded' => extension_loaded('redis') && class_exists('Redis'),
     'frontends' => $env['cache']['frontend'] ?? [],
+    // Varnish hosts: native's full_page clean purges them (FlushAllCacheObserver).
+    'http_cache_hosts' => !empty($env['http_cache_hosts']),
 ], JSON_UNESCAPED_SLASHES);

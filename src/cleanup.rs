@@ -72,6 +72,9 @@ enum CacheMaintenanceAttempt {
 struct CacheEnvInspection {
     redis_extension_loaded: bool,
     frontends: Value,
+    /// env.php has `http_cache_hosts` (Varnish).
+    #[serde(default)]
+    http_cache_hosts: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +116,14 @@ fn inspect_cache_env(root: &Path) -> Option<CacheEnvInspection> {
 fn redis_cache_maintenance_eligibility(
     inspection: &CacheEnvInspection,
 ) -> RedisCacheMaintenanceEligibility {
+    if inspection.http_cache_hosts {
+        // Native's full_page clean purges Varnish through http_cache_hosts; a direct Redis
+        // flush cannot, so use Magento's cache manager (same observer as native).
+        return RedisCacheMaintenanceEligibility::Unsupported(
+            "http_cache_hosts is configured: Varnish must be purged by Magento's cache clean"
+                .to_string(),
+        );
+    }
     if !inspection.redis_extension_loaded {
         return RedisCacheMaintenanceEligibility::Unsupported(
             "php redis extension is unavailable".to_string(),
@@ -517,6 +528,17 @@ mod tests {
     }
 
     #[test]
+    fn redis_cache_eligibility_rejects_varnish_installs() {
+        let mut inspection = cache_inspection(json!({
+            "default": redis_frontend("0", "b31_"),
+            "page_cache": redis_frontend("1", "b31_")
+        }));
+        inspection.http_cache_hosts = true;
+
+        assert_unsupported_contains(&inspection, "http_cache_hosts");
+    }
+
+    #[test]
     fn redis_endpoint_parses_php_string_numbers() {
         let endpoint = redis_endpoint(&redis_frontend("12", "b31_")).expect("endpoint");
 
@@ -528,6 +550,7 @@ mod tests {
         CacheEnvInspection {
             redis_extension_loaded: true,
             frontends,
+            http_cache_hosts: false,
         }
     }
 

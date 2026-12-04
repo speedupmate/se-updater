@@ -8,6 +8,7 @@ mod error;
 mod lock;
 mod manifest;
 mod native;
+mod php;
 mod plan;
 mod recurring;
 mod recurring_executor;
@@ -1337,6 +1338,7 @@ fn print_doctor(report: &doctor::DoctorReport) {
     print_doctor_check("state", &report.state);
     print_doctor_check("lock", &report.lock);
     print_doctor_check("runtime_writable", &report.runtime_writable);
+    print_doctor_check("php_payloads", &report.php_payloads);
     if let Some(hash) = &report.manifest_hash {
         println!("manifest_hash: {hash}");
     }

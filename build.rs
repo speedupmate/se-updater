@@ -11,6 +11,7 @@ fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
     let profiles_root = Path::new(&manifest_dir).join("profiles");
     println!("cargo:rerun-if-changed=profiles");
+    // php/*.php are embedded with include_str!, which cargo tracks itself.
 
     let mut entries = Vec::new();
     for dir in EMBEDDED_DIRS {

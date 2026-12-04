@@ -4,230 +4,10 @@ use crate::recurring::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use std::process::Command;
 
-const RECURRING_EXECUTOR_PHP: &str = r#"
-function se_updater_fail(string $message, int $code): void {
-    fwrite(STDERR, $message . PHP_EOL);
-    exit($code);
-}
+const RECURRING_EXECUTOR_PHP: &str = include_str!("../php/recurring_executor.php");
 
-function se_updater_kind(array $handler): string {
-    $kind = $handler['kind'] ?? '';
-    if ($kind !== 'schema' && $kind !== 'data') {
-        se_updater_fail('unsupported recurring handler kind: ' . $kind, 21);
-    }
-    return $kind;
-}
-
-$root = getenv('SE_UPDATER_ROOT') ?: getcwd();
-$root = rtrim($root, DIRECTORY_SEPARATOR);
-$payload = getenv('SE_UPDATER_RECURRING_HANDLERS') ?: '';
-$dryRun = getenv('SE_UPDATER_RECURRING_DRY_RUN') === '1';
-if ($payload === '') {
-    se_updater_fail('missing recurring handler payload', 10);
-}
-$handlers = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
-if (!is_array($handlers)) {
-    se_updater_fail('recurring handler payload must decode to an array', 11);
-}
-
-$bootstrapPath = $root . DIRECTORY_SEPARATOR . 'app/bootstrap.php';
-if (!is_file($bootstrapPath)) {
-    se_updater_fail('missing bootstrap.php: ' . $bootstrapPath, 12);
-}
-require $bootstrapPath;
-
-$allowlistPayload = getenv('SE_UPDATER_BRIDGE_ALLOWLIST') ?: '';
-if ($allowlistPayload === '') {
-    se_updater_fail('missing bridge allowlist payload', 13);
-}
-$allowed = json_decode($allowlistPayload, true, 512, JSON_THROW_ON_ERROR);
-if (!is_array($allowed)) {
-    se_updater_fail('bridge allowlist payload must decode to an object', 14);
-}
-
-function se_updater_profile_bridge_allowed(array $handler): bool {
-    $profile = $handler['profile'] ?? null;
-    return is_array($profile) && ($profile['mode'] ?? '') === 'bridge_execute';
-}
-
-try {
-    $bootstrap = \Magento\Framework\App\Bootstrap::create(BP, $_SERVER);
-    $objectManager = $bootstrap->getObjectManager();
-    $moduleResource = $objectManager->get(\Magento\Framework\Module\ModuleResource::class);
-    $schemaSetup = new \Magento\Setup\Module\Setup(
-        $objectManager->get(\Magento\Framework\App\ResourceConnection::class)
-    );
-    $dataSetup = new \Magento\Setup\Module\DataSetup(
-        $objectManager->get(\Magento\Framework\Module\Setup\Context::class)
-    );
-
-    // Validate and instantiate every handler before any install() runs. DDL commits implicitly,
-    // so a transaction cannot undo a partial run; failing before the first side effect can.
-    $prepared = [];
-    foreach ($handlers as $handler) {
-        if (($handler['action'] ?? '') !== 'requires_native') {
-            continue;
-        }
-        $className = (string)($handler['class_name'] ?? '');
-        $module = (string)($handler['module'] ?? '');
-        $kind = se_updater_kind($handler);
-        if ((!isset($allowed[$className]) || $allowed[$className] !== $kind) && !se_updater_profile_bridge_allowed($handler)) {
-            se_updater_fail('recurring handler is not allowlisted for bridge execution: ' . $className . ' ' . $kind, 20);
-        }
-        if (!class_exists($className)) {
-            se_updater_fail('recurring handler class does not exist: ' . $className, 22);
-        }
-        $instance = null;
-        if (!$dryRun) {
-            $instance = $objectManager->create($className);
-            if ($kind === 'schema' && !$instance instanceof \Magento\Framework\Setup\InstallSchemaInterface) {
-                se_updater_fail('schema recurring handler does not implement InstallSchemaInterface: ' . $className, 23);
-            }
-            if ($kind === 'data' && !$instance instanceof \Magento\Framework\Setup\InstallDataInterface) {
-                se_updater_fail('data recurring handler does not implement InstallDataInterface: ' . $className, 24);
-            }
-        }
-        $prepared[] = [$module, $kind, $className, $instance];
-    }
-
-    $executed = [];
-    foreach ($prepared as [$module, $kind, $className, $instance]) {
-        $setup = $kind === 'schema' ? $schemaSetup : $dataSetup;
-        $version = $kind === 'schema'
-            ? ($moduleResource->getDbVersion($module) ?: '')
-            : ($moduleResource->getDataVersion($module) ?: '');
-        $context = new \Magento\Setup\Model\ModuleContext($version);
-
-        $handlerStart = microtime(true);
-        if ($instance !== null) {
-            $instance->install($setup, $context);
-        }
-        $elapsedMs = (int)round((microtime(true) - $handlerStart) * 1000);
-
-        $executed[] = [
-            'module' => $module,
-            'kind' => $kind,
-            'class_name' => $className,
-            'dry_run' => $dryRun,
-            'elapsed_ms' => $elapsedMs,
-        ];
-    }
-
-    echo json_encode([
-        'schema_version' => 1,
-        'dry_run' => $dryRun,
-        'executed' => $executed,
-    ], JSON_THROW_ON_ERROR);
-} catch (Throwable $e) {
-    se_updater_fail($e->getMessage() . "\n" . $e->getTraceAsString(), 30);
-}
-"#;
-
-const MESSAGE_QUEUE_EXECUTOR_PHP: &str = r#"
-function se_updater_fail(string $message, int $code): void {
-    fwrite(STDERR, $message . PHP_EOL);
-    exit($code);
-}
-
-function se_updater_quote_identifier(string $identifier): string {
-    if (!preg_match('/^[A-Za-z0-9_]+$/', $identifier)) {
-        se_updater_fail('unsafe table identifier: ' . $identifier, 20);
-    }
-    return '`' . str_replace('`', '``', $identifier) . '`';
-}
-
-function se_updater_table(string $prefix, string $name): string {
-    return se_updater_quote_identifier($prefix . $name);
-}
-
-$root = getenv('SE_UPDATER_ROOT') ?: getcwd();
-$envPath = rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . 'app/etc/env.php';
-$payload = getenv('SE_UPDATER_RECURRING_HANDLERS') ?: '';
-if (!is_file($envPath)) {
-    se_updater_fail('missing env.php: ' . $envPath, 10);
-}
-if ($payload === '') {
-    se_updater_fail('missing recurring handler payload', 11);
-}
-$handlers = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
-if (!is_array($handlers)) {
-    se_updater_fail('recurring handler payload must decode to an array', 12);
-}
-
-$env = require $envPath;
-$db = $env['db'] ?? [];
-$connections = $db['connection'] ?? [];
-$connectionName = $env['resource']['default_setup']['connection'] ?? 'default';
-$connection = $connections[$connectionName] ?? $connections['default'] ?? null;
-if (!is_array($connection)) {
-    se_updater_fail('missing default DB connection in env.php', 13);
-}
-$prefix = (string)($db['table_prefix'] ?? '');
-if ($prefix !== '' && !preg_match('/^[A-Za-z0-9_]+$/', $prefix)) {
-    se_updater_fail('unsafe table prefix: ' . $prefix, 14);
-}
-
-$host = (string)($connection['host'] ?? 'localhost');
-$dbname = (string)($connection['dbname'] ?? '');
-$username = (string)($connection['username'] ?? '');
-$password = (string)($connection['password'] ?? '');
-$port = isset($connection['port']) ? (string)$connection['port'] : '';
-if ($dbname === '') {
-    se_updater_fail('missing DB name in env.php', 15);
-}
-if ($port === '' && preg_match('/^([^:]+):(\d+)$/', $host, $matches)) {
-    $host = $matches[1];
-    $port = $matches[2];
-}
-if ($host !== '' && $host[0] === '/') {
-    $dsn = 'mysql:unix_socket=' . $host . ';dbname=' . $dbname . ';charset=utf8mb4';
-} else {
-    $dsn = 'mysql:host=' . $host . ';dbname=' . $dbname . ';charset=utf8mb4';
-    if ($port !== '') {
-        $dsn .= ';port=' . $port;
-    }
-}
-$pdo = new PDO($dsn, $username, $password, [
-    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-]);
-$init = (string)($connection['initStatements'] ?? '');
-if ($init !== '') {
-    $pdo->exec($init);
-}
-
-$table = se_updater_table($prefix, 'queue_poison_pill');
-$version = uniqid('version-');
-$start = microtime(true);
-$count = (int)$pdo->query('SELECT COUNT(*) FROM ' . $table)->fetchColumn();
-if ($count > 0) {
-    $stmt = $pdo->prepare('UPDATE ' . $table . ' SET version = ?');
-    $stmt->execute([$version]);
-} else {
-    $stmt = $pdo->prepare('INSERT INTO ' . $table . ' (version) VALUES (?)');
-    $stmt->execute([$version]);
-}
-$elapsedMs = (int)round((microtime(true) - $start) * 1000);
-
-$executed = [];
-foreach ($handlers as $handler) {
-    $executed[] = [
-        'module' => (string)($handler['module'] ?? 'Magento_MessageQueue'),
-        'kind' => (string)($handler['kind'] ?? 'schema'),
-        'class_name' => (string)($handler['class_name'] ?? 'Magento\\MessageQueue\\Setup\\Recurring'),
-        'dry_run' => false,
-        'elapsed_ms' => $elapsedMs,
-    ];
-}
-
-echo json_encode([
-    'schema_version' => 1,
-    'dry_run' => false,
-    'executed' => $executed,
-], JSON_THROW_ON_ERROR);
-"#;
+const MESSAGE_QUEUE_EXECUTOR_PHP: &str = include_str!("../php/message_queue_executor.php");
 
 /// Magento-owned handlers the PHP bridge may execute when their predicate cannot prove clean.
 /// This is the only allowlist: the bridge script receives it as JSON.
@@ -327,17 +107,20 @@ pub fn execute_recurring_handlers(
 
     let payload = serde_json::to_string(&handlers)?;
     let script = executor_script_for_handlers(&handlers);
-    let output = Command::new("php")
-        .arg("-d")
-        .arg("display_errors=stderr")
-        .arg("-r")
-        .arg(script)
-        .current_dir(root)
-        .env("SE_UPDATER_ROOT", root)
-        .env("SE_UPDATER_RECURRING_HANDLERS", payload)
-        .env("SE_UPDATER_BRIDGE_ALLOWLIST", bridge_allowlist_payload()?)
-        .output()
-        .map_err(Error::RecurringExecutorStart)?;
+    let allowlist = bridge_allowlist_payload()?;
+    let output = crate::php::run(
+        root,
+        crate::php::PhpRun {
+            script,
+            display_errors_stderr: true,
+            env: &[("SE_UPDATER_ROOT", &root.to_string_lossy())],
+            payloads: &[
+                ("SE_UPDATER_RECURRING_HANDLERS", &payload),
+                ("SE_UPDATER_BRIDGE_ALLOWLIST", &allowlist),
+            ],
+        },
+    )
+    .map_err(Error::RecurringExecutorStart)?;
 
     if !output.status.success() {
         return Err(Error::RecurringExecutorExit {

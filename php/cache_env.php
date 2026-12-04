@@ -1,0 +1,11 @@
+<?php
+$envPath = 'app/etc/env.php';
+if (!is_file($envPath)) {
+    echo json_encode(['redis_extension_loaded' => false, 'frontends' => null]);
+    exit(0);
+}
+$env = require $envPath;
+echo json_encode([
+    'redis_extension_loaded' => extension_loaded('redis') && class_exists('Redis'),
+    'frontends' => $env['cache']['frontend'] ?? [],
+], JSON_UNESCAPED_SLASHES);

@@ -12,10 +12,15 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Shared DB connection prelude (`se_updater_connect()` and helpers).
+pub const CONNECT_PHP: &str = include_str!("../php/_connect.php");
+
 #[derive(Debug, Clone, Copy)]
 pub struct PhpRun<'a> {
     /// PHP source, starting with `<?php`.
     pub script: &'a str,
+    /// Prepend `php/_connect.php` (scripts that open Magento's DB connection themselves).
+    pub with_connect: bool,
     /// Pass `-d display_errors=stderr`, so PHP notices never mix into JSON on stdout.
     pub display_errors_stderr: bool,
     /// Small scalar values (paths, versions, hashes).
@@ -51,12 +56,19 @@ pub fn run(root: &Path, run: PhpRun<'_>) -> io::Result<Output> {
         command.env(format!("{name}_FILE"), &file.path);
     }
 
+    let source = if run.with_connect {
+        let body = run.script.strip_prefix("<?php").unwrap_or(run.script);
+        std::borrow::Cow::Owned(format!("{CONNECT_PHP}\n{body}"))
+    } else {
+        std::borrow::Cow::Borrowed(run.script)
+    };
+
     let mut child = command.spawn()?;
     // PHP reads the whole script before it executes anything, so nothing is written to the
     // stdout/stderr pipes while we are still writing stdin.
     {
         let mut stdin = child.stdin.take().expect("stdin is piped");
-        stdin.write_all(run.script.as_bytes())?;
+        stdin.write_all(source.as_bytes())?;
     }
     let output = child.wait_with_output();
     drop(payload_files);
@@ -133,6 +145,7 @@ mod tests {
             temp.path(),
             PhpRun {
                 script: &script,
+                with_connect: false,
                 display_errors_stderr: true,
                 env: &[("SE_UPDATER_SCALAR", "scalar")],
                 payloads: &[("SE_UPDATER_TEST", &payload)],
@@ -161,6 +174,7 @@ mod tests {
             temp.path(),
             PhpRun {
                 script: "<?php echo 1;",
+                with_connect: false,
                 display_errors_stderr: false,
                 env: &[],
                 payloads: &[("SE_UPDATER_TEST", "{}")],

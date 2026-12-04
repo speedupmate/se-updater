@@ -126,6 +126,7 @@ pub fn build_recurring_plan_with_profile_payload(
         root,
         crate::php::PhpRun {
             script: RECURRING_PLAN_PHP,
+            with_connect: true,
             display_errors_stderr: true,
             env: &[("SE_UPDATER_ROOT", &root.to_string_lossy())],
             payloads: &profile_payloads,

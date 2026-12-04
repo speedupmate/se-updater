@@ -77,6 +77,7 @@ pub fn read_db_state(root: &Path) -> Result<DbState> {
         root,
         crate::php::PhpRun {
             script: DB_PROBE_PHP,
+            with_connect: true,
             display_errors_stderr: true,
             env: &[("SE_UPDATER_ROOT", &root.to_string_lossy())],
             payloads: &[],

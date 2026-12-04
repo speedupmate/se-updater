@@ -118,6 +118,8 @@ pub fn planner_contract_hash() -> String {
     hasher.update(crate::recurring::RECURRING_PLAN_PHP.as_bytes());
     hasher.update(b"\0");
     hasher.update(RECURRING_RUNTIME_PHP.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crate::php::CONNECT_PHP.as_bytes());
     hasher.finalize().to_hex().to_string()
 }
 
@@ -197,6 +199,7 @@ pub fn read_recurring_runtime_state(
         root,
         crate::php::PhpRun {
             script: RECURRING_RUNTIME_PHP,
+            with_connect: true,
             display_errors_stderr: true,
             env: &[
                 ("SE_UPDATER_ROOT", &root.to_string_lossy()),

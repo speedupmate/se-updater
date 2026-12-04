@@ -1,20 +1,4 @@
 <?php
-function se_updater_fail(string $message, int $code): void {
-    fwrite(STDERR, $message . PHP_EOL);
-    exit($code);
-}
-
-function se_updater_quote_identifier(string $identifier): string {
-    if (!preg_match('/^[A-Za-z0-9_]+$/', $identifier)) {
-        se_updater_fail('unsafe table identifier: ' . $identifier, 20);
-    }
-    return '`' . str_replace('`', '``', $identifier) . '`';
-}
-
-function se_updater_table(string $prefix, string $name): string {
-    return se_updater_quote_identifier($prefix . $name);
-}
-
 function se_updater_table_exists(PDO $pdo, string $prefix, string $name): bool {
     $stmt = $pdo->prepare('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?');
     $stmt->execute([$prefix . $name]);
@@ -1357,46 +1341,7 @@ if (!is_array($env) || !is_array($config)) {
     se_updater_fail('env.php/config.php did not return arrays', 13);
 }
 
-$db = $env['db'] ?? [];
-$connections = $db['connection'] ?? [];
-$connectionName = $env['resource']['default_setup']['connection'] ?? 'default';
-$connection = $connections[$connectionName] ?? $connections['default'] ?? null;
-if (!is_array($connection)) {
-    se_updater_fail('missing default DB connection in env.php', 14);
-}
-$prefix = (string)($db['table_prefix'] ?? '');
-if ($prefix !== '' && !preg_match('/^[A-Za-z0-9_]+$/', $prefix)) {
-    se_updater_fail('unsafe table prefix: ' . $prefix, 15);
-}
-
-$host = (string)($connection['host'] ?? 'localhost');
-$dbname = (string)($connection['dbname'] ?? '');
-$username = (string)($connection['username'] ?? '');
-$password = (string)($connection['password'] ?? '');
-$port = isset($connection['port']) ? (string)$connection['port'] : '';
-if ($dbname === '') {
-    se_updater_fail('missing DB name in env.php', 16);
-}
-if ($port === '' && preg_match('/^([^:]+):(\d+)$/', $host, $matches)) {
-    $host = $matches[1];
-    $port = $matches[2];
-}
-if ($host !== '' && $host[0] === '/') {
-    $dsn = 'mysql:unix_socket=' . $host . ';dbname=' . $dbname . ';charset=utf8mb4';
-} else {
-    $dsn = 'mysql:host=' . $host . ';dbname=' . $dbname . ';charset=utf8mb4';
-    if ($port !== '') {
-        $dsn .= ';port=' . $port;
-    }
-}
-$pdo = new PDO($dsn, $username, $password, [
-    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-]);
-$init = (string)($connection['initStatements'] ?? '');
-if ($init !== '') {
-    $pdo->exec($init);
-}
+[$pdo, $prefix, $connectionName, $dbname] = se_updater_connect($env);
 
 require $bootstrapPath;
 $objectManager = null;

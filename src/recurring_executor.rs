@@ -112,6 +112,8 @@ pub fn execute_recurring_handlers(
         root,
         crate::php::PhpRun {
             script,
+            // The message-queue executor opens the DB itself; the bridge bootstraps Magento.
+            with_connect: script == MESSAGE_QUEUE_EXECUTOR_PHP,
             display_errors_stderr: true,
             env: &[("SE_UPDATER_ROOT", &root.to_string_lossy())],
             payloads: &[

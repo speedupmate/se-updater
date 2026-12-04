@@ -95,6 +95,7 @@ fn inspect_cache_env(root: &Path) -> Option<CacheEnvInspection> {
         root,
         crate::php::PhpRun {
             script,
+            with_connect: false,
             display_errors_stderr: false,
             env: &[],
             payloads: &[],
@@ -253,6 +254,7 @@ fn try_fast_redis_cache_maintenance(root: &Path) -> Result<CacheMaintenanceAttem
         root,
         crate::php::PhpRun {
             script,
+            with_connect: false,
             display_errors_stderr: true,
             env: &[],
             payloads: &[],
@@ -281,6 +283,7 @@ fn flush_config_and_clean_caches_via_magento(root: &Path) -> Result<()> {
         root,
         crate::php::PhpRun {
             script,
+            with_connect: false,
             display_errors_stderr: false,
             env: &[],
             payloads: &[],

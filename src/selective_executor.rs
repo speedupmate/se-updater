@@ -76,6 +76,7 @@ pub fn execute_metadata_only_modules(
         root,
         crate::php::PhpRun {
             script: METADATA_ONLY_ENABLE_PHP,
+            with_connect: false,
             display_errors_stderr: true,
             env: &[("SE_UPDATER_ROOT", &root.to_string_lossy())],
             payloads: &[("SE_UPDATER_SELECTIVE_MODULES", &payload)],

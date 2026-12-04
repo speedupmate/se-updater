@@ -203,11 +203,24 @@ pub fn load_state(root: &Path) -> Result<Option<State>> {
 }
 
 pub fn write_state(root: &Path, state: &State) -> Result<()> {
-    write_json_atomic_with_mode(&state_path(root), state, Some(STATE_FILE_MODE))
+    write_json_atomic(&state_path(root), state)
 }
 
-/// state.json carries digests of env.php values; keep it from other users.
-const STATE_FILE_MODE: u32 = 0o640;
+/// Mode of state.json, last-decision.json and the history files: the deploy group may read
+/// reports, other users may not. Files are created with it, never widened during a write.
+pub const STATE_FILE_MODE: u32 = 0o640;
+
+/// Opens `path` with `STATE_FILE_MODE` from creation and tightens an existing wider file.
+fn open_private(path: &Path, options: &mut OpenOptions) -> Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = options.mode(STATE_FILE_MODE).open(path).with_path(path)?;
+    let mode = file.metadata().with_path(path)?.permissions().mode() & 0o777;
+    if mode & !STATE_FILE_MODE != 0 {
+        file.set_permissions(fs::Permissions::from_mode(STATE_FILE_MODE))
+            .with_path(path)?;
+    }
+    Ok(file)
+}
 
 pub fn write_last_decision<T: Serialize>(root: &Path, decision: &T) -> Result<()> {
     write_json_atomic(&last_decision_path(root), decision)
@@ -241,13 +254,11 @@ fn append_history_with_limit<T: Serialize>(root: &Path, report: &T, rotate_at: u
         }
     }
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .with_path(&path)?;
-    serde_json::to_writer(&mut file, report)?;
-    file.write_all(b"\n").with_path(&path)?;
+    let mut file = open_private(&path, OpenOptions::new().create(true).append(true))?;
+    let mut line = serde_json::to_vec(report)?;
+    line.push(b'\n');
+    file.write_all(&line).with_path(&path)?;
+    file.sync_data().with_path(&path)?;
     Ok(())
 }
 
@@ -280,26 +291,23 @@ fn read_history_file(path: &Path, limit: usize) -> Result<Vec<serde_json::Value>
     Ok(entries)
 }
 
+/// Writes `value` to `path` atomically: a 0640 temp file, fsynced, renamed over the target.
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    write_json_atomic_with_mode(path, value, None)
-}
-
-fn write_json_atomic_with_mode<T: Serialize>(
-    path: &Path,
-    value: &T,
-    mode: Option<u32>,
-) -> Result<()> {
     let dir = path.parent().expect("json path has parent");
     fs::create_dir_all(dir).with_path(dir)?;
 
     let temp_path = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value)?;
-    fs::write(&temp_path, bytes).with_path(&temp_path)?;
-    if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp_path, fs::Permissions::from_mode(mode)).with_path(&temp_path)?;
-    }
+    // A leftover temp file from a crash may have a wider mode; start fresh.
+    let _ = fs::remove_file(&temp_path);
+    let mut file = open_private(&temp_path, OpenOptions::new().write(true).create_new(true))?;
+    file.write_all(&bytes).with_path(&temp_path)?;
+    file.sync_all().with_path(&temp_path)?;
+    drop(file);
     fs::rename(&temp_path, path).with_path(path)?;
+    if let Ok(dir) = fs::File::open(dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -520,5 +528,31 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, STATE_FILE_MODE);
+    }
+
+    #[test]
+    fn reports_and_history_are_private_and_wider_files_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        // Files left by an older version with world-readable modes.
+        fs::create_dir_all(root.join("var/se-updater")).expect("dir");
+        for path in [last_decision_path(root), history_path(root)] {
+            fs::write(&path, "").expect("old file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).expect("chmod");
+        }
+
+        write_last_decision(root, &json!({ "n": 1 })).expect("last decision");
+        append_history(root, &json!({ "n": 1 })).expect("history");
+        append_history_with_limit(root, &json!({ "n": 2 }), 1).expect("rotate");
+
+        for path in [
+            last_decision_path(root),
+            history_path(root),
+            rotated_history_path(root),
+        ] {
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, STATE_FILE_MODE, "{}", path.display());
+        }
     }
 }

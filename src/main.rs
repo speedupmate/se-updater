@@ -1400,6 +1400,7 @@ fn print_doctor(report: &doctor::DoctorReport) {
     print_doctor_check("lock", &report.lock);
     print_doctor_check("runtime_writable", &report.runtime_writable);
     print_doctor_check("php_payloads", &report.php_payloads);
+    print_doctor_check("file_modes", &report.file_modes);
     if let Some(hash) = &report.manifest_hash {
         println!("manifest_hash: {hash}");
     }

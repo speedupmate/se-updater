@@ -168,6 +168,30 @@ if (se_updater_table_exists($pdo, $prefix, 'cron_schedule')) {
 } else {
     $sections[] = se_updater_missing_section('cron_schedule_running');
 }
+// Stores decide the default store and per-store config the planner's predicates resolve.
+foreach (['store_website' => 'website_id', 'store_group' => 'group_id', 'store' => 'store_id'] as $storeTable => $storeKey) {
+    $sections[] = se_updater_table_section(
+        $pdo,
+        $prefix,
+        $storeTable,
+        'SELECT * FROM ' . se_updater_table($prefix, $storeTable) . ' ORDER BY ' . se_updater_quote_identifier($storeKey)
+    );
+}
+// The expected mview trigger SQL lists the columns of each subscribed table; a column change
+// changes it while the triggers themselves stay the same.
+$sections[] = se_updater_query_section(
+    $pdo,
+    'trigger_table_columns',
+    'SELECT c.TABLE_NAME, c.COLUMN_NAME, c.ORDINAL_POSITION, c.COLUMN_TYPE FROM information_schema.COLUMNS c'
+    . ' WHERE c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME IN ('
+    . 'SELECT DISTINCT t.EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS t WHERE t.TRIGGER_SCHEMA = DATABASE()'
+    . ') ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION'
+);
+// Read by the ServicesId predicate through ServicesConfig::getCloudId().
+$cloudProject = getenv('MAGENTO_CLOUD_PROJECT');
+$sections[] = se_updater_section('environment', [
+    ['name' => 'MAGENTO_CLOUD_PROJECT', 'value' => $cloudProject === false ? null : (string)$cloudProject],
+]);
 $sections[] = se_updater_table_section(
     $pdo,
     $prefix,

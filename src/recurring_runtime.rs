@@ -28,6 +28,8 @@ pub const RECURRING_CONFIG_INPUT_FILES: &[&str] = &[
     "etc/events.xml",
     "etc/frontend/events.xml",
     "etc/frontend/di.xml",
+    // Default config feeds predicates that list payment methods and services settings.
+    "etc/config.xml",
 ];
 const GLOBAL_CONFIG_INPUT_FILES: &[&str] = &["app/etc/di.xml", "app/etc/hyva-themes.json"];
 
@@ -491,6 +493,10 @@ mod tests {
             section(&state, "theme").missing,
             "absent tables are reported missing"
         );
+        // TKT-063 inputs: present even on a bare database.
+        assert!(section(&state, "store").missing);
+        assert!(!section(&state, "environment").missing);
+        assert!(!section(&state, "trigger_table_columns").missing);
         // Compare sections, not the whole key: information_schema sections cover the whole
         // database, which other tests change in parallel.
         let again = read_recurring_runtime_state(&fixture.root(), &inputs).expect("runtime probe");

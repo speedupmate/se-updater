@@ -45,8 +45,14 @@ function se_updater_profile_bridge_allowed(array $handler): bool {
 }
 
 try {
+    // As bin/magento does: a PHP warning or notice in a handler aborts the run (and se-updater
+    // falls back to native) instead of passing silently.
+    set_error_handler([new \Magento\Framework\App\ErrorHandler(), 'handler']);
     $bootstrap = \Magento\Framework\App\Bootstrap::create(BP, $_SERVER);
     $objectManager = $bootstrap->getObjectManager();
+    // As Installer::installSchema/installDataFixtures do: keeps reindexing in recurring handlers
+    // serial (Magento\Indexer\Model\ProcessManager checks this flag).
+    $objectManager->get(\Magento\Framework\Registry::class)->register('setup-mode-enabled', true);
     $moduleResource = $objectManager->get(\Magento\Framework\Module\ModuleResource::class);
     $schemaSetup = new \Magento\Setup\Module\Setup(
         $objectManager->get(\Magento\Framework\App\ResourceConnection::class)

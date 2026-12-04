@@ -420,7 +420,8 @@ Safe failure behavior is intentional:
 - Recurring bridge or selective executor failed: native fallback (state is not updated by the failed attempt).
 - Cached native output missing for the requested mode: native fallback to refresh it.
 - Unsupported extra native args: native fallback.
-- Native Magento failed: the error is reported and `state.json` is left unchanged.
+- Native Magento failed: se-updater exits with Magento's exit code and `state.json` is left unchanged.
+- Bookkeeping failed after the work was done (native succeeded, or a skip or selective run completed its side effects): rebuilding the manifest, probing the DB, writing `state.json` or writing the run report prints `warning: …` on stderr, is recorded in `outcome.warnings` where possible, and the run still exits 0. An unwritten `state.json` keeps the previous trusted state, so the next run decides against it (it either still matches or goes native).
 
 ## Command Reference
 

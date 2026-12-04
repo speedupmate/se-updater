@@ -621,7 +621,7 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
         report.outcome.kind = OutcomeKind::PlannedOnly;
         report.outcome.planned = planned;
         if setup_lock.is_some() {
-            persist_report(&root, &mut report, total_start)?;
+            finish_report(&root, &mut report, total_start);
         }
         println!("{message}");
         return Ok(());
@@ -720,12 +720,12 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                             report.recurring_plan.clone(),
                             report.recurring_runtime_state.clone(),
                         ) {
-                            let state_write_start = Instant::now();
                             let (lock_baseline, config_baseline) =
                                 capture_baselines(&root, &manifest);
-                            write_state(
+                            record_state(
                                 &root,
-                                &State::new_after_skip(
+                                &mut report,
+                                State::new_after_skip(
                                     manifest.clone(),
                                     Some(current_db_state),
                                     recurring_plan,
@@ -733,12 +733,10 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
                                     state.as_ref(),
                                 )
                                 .with_baselines(lock_baseline, config_baseline),
-                            )?;
-                            report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
-                            report.state_updated = true;
+                            );
                         }
                         report.outcome.kind = OutcomeKind::Skipped;
-                        persist_report(&root, &mut report, total_start)?;
+                        finish_report(&root, &mut report, total_start);
                         if config.keep_generated {
                             replay_native_output(cached_output, config.color);
                         } else {
@@ -783,15 +781,25 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             }
             report.native_error = Some(error.to_string());
             report.outcome.kind = OutcomeKind::NativeFailed;
-            persist_report(&root, &mut report, total_start)?;
+            finish_report(&root, &mut report, total_start);
             return Err(error);
         }
     };
     report.native_exit_code = Some(0);
     report.outcome.kind = OutcomeKind::Native;
 
+    // Point of no return: native succeeded. Everything below is bookkeeping.
     let post_manifest_start = Instant::now();
-    let successful_manifest = build_manifest(&root)?;
+    let successful_manifest = match build_manifest(&root) {
+        Ok(manifest) => Some(manifest),
+        Err(error) => {
+            warn(
+                &mut report,
+                format!("native setup:upgrade succeeded, but se-updater could not rebuild the manifest, so state.json is not updated: {error}"),
+            );
+            None
+        }
+    };
     report.metrics.post_native_manifest_ms = Some(elapsed_ms(post_manifest_start));
 
     let post_db_start = Instant::now();
@@ -801,30 +809,29 @@ fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
             let message = format!(
                 "native setup:upgrade succeeded, but se-updater could not capture DB state: {error}"
             );
-            eprintln!("warning: {message}");
-            report.outcome.warnings.push(message.clone());
-            report.state_capture_error = Some(message);
+            report.state_capture_error = Some(message.clone());
+            warn(&mut report, message);
             None
         }
     };
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
-    let state_write_start = Instant::now();
-    let (lock_baseline, config_baseline) = capture_baselines(&root, &successful_manifest);
-    write_state(
-        &root,
-        &State::new_with_native_output(
-            successful_manifest,
-            successful_db_state,
-            native_output,
-            state.as_ref(),
-        )
-        .with_baselines(lock_baseline, config_baseline),
-    )?;
-    report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
-    report.state_updated = true;
+    if let Some(successful_manifest) = successful_manifest {
+        let (lock_baseline, config_baseline) = capture_baselines(&root, &successful_manifest);
+        record_state(
+            &root,
+            &mut report,
+            State::new_with_native_output(
+                successful_manifest,
+                successful_db_state,
+                native_output,
+                state.as_ref(),
+            )
+            .with_baselines(lock_baseline, config_baseline),
+        );
+    }
 
-    persist_report(&root, &mut report, total_start)?;
+    finish_report(&root, &mut report, total_start);
     Ok(())
 }
 
@@ -985,33 +992,55 @@ fn run_selective_metadata_path(
     report.metrics.skip_side_effect_ms = Some(elapsed_ms(side_effect_start));
     report.skip_side_effect_strategy = cleanup_output.cache_strategy.clone();
 
+    // Point of no return: modules are enabled and side effects completed. Everything below is
+    // bookkeeping; failures are warnings and the selective outcome stands.
+    report.outcome.kind = OutcomeKind::Selective;
+
     let post_manifest_start = Instant::now();
-    let successful_manifest = build_manifest(root)?;
+    let successful_manifest = match build_manifest(root) {
+        Ok(manifest) => Some(manifest),
+        Err(error) => {
+            warn(
+                report,
+                format!("selective setup succeeded, but se-updater could not rebuild the manifest, so state.json is not updated: {error}"),
+            );
+            None
+        }
+    };
     report.metrics.post_native_manifest_ms = Some(elapsed_ms(post_manifest_start));
 
     let post_db_start = Instant::now();
-    let successful_db_state = Some(db::read_db_state(root)?);
+    let successful_db_state = match db::read_db_state(root) {
+        Ok(db_state) => Some(db_state),
+        Err(error) => {
+            let message = format!(
+                "selective setup succeeded, but se-updater could not capture DB state: {error}"
+            );
+            report.state_capture_error = Some(message.clone());
+            warn(report, message);
+            None
+        }
+    };
     report.metrics.post_native_db_probe_ms = Some(elapsed_ms(post_db_start));
 
-    let state_write_start = Instant::now();
-    let (lock_baseline, config_baseline) = capture_baselines(root, &successful_manifest);
-    write_state(
-        root,
-        &State::new_after_selective(
-            successful_manifest,
-            successful_db_state,
-            native_output.clone(),
-            recurring_plan,
-            runtime_state,
-            previous_state,
-        )
-        .with_baselines(lock_baseline, config_baseline),
-    )?;
-    report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
-    report.state_updated = true;
-    report.outcome.kind = OutcomeKind::Selective;
+    if let Some(successful_manifest) = successful_manifest {
+        let (lock_baseline, config_baseline) = capture_baselines(root, &successful_manifest);
+        record_state(
+            root,
+            report,
+            State::new_after_selective(
+                successful_manifest,
+                successful_db_state,
+                native_output.clone(),
+                recurring_plan,
+                runtime_state,
+                previous_state,
+            )
+            .with_baselines(lock_baseline, config_baseline),
+        );
+    }
 
-    persist_report(root, report, total_start)?;
+    finish_report(root, report, total_start);
     if config.keep_generated {
         replay_native_output(&native_output, config.color);
     } else {
@@ -1199,10 +1228,41 @@ fn recurring_decision_for_plan(decision: Decision, plan: &RecurringPlan) -> Deci
     }
 }
 
-fn persist_report(root: &Path, report: &mut RunReport, total_start: Instant) -> Result<()> {
+const DOCTOR_HINT: &str = "run `se-updater doctor` to check var/se-updater";
+
+/// Records a warning for bookkeeping that failed after the upgrade work was done. The run
+/// still succeeds: an unwritten state leaves the previous trusted state in place, so the next
+/// run decides against older state (it either still matches or goes native).
+fn warn(report: &mut RunReport, message: String) {
+    eprintln!("warning: {message}");
+    report.outcome.warnings.push(message);
+}
+
+/// Writes the trusted state after successful work; a failure is a warning.
+fn record_state(root: &Path, report: &mut RunReport, state: State) {
+    let state_write_start = Instant::now();
+    match write_state(root, &state) {
+        Ok(()) => report.state_updated = true,
+        Err(error) => warn(
+            report,
+            format!("could not write state.json, the previous trusted state is kept: {error}; {DOCTOR_HINT}"),
+        ),
+    }
+    report.metrics.state_write_ms = Some(elapsed_ms(state_write_start));
+}
+
+/// Writes last-decision.json and appends to history.jsonl. Never fails the run.
+fn finish_report(root: &Path, report: &mut RunReport, total_start: Instant) {
     report.metrics.total_ms = Some(elapsed_ms(total_start));
-    write_last_decision(root, report)?;
-    append_history(root, report)
+    if let Err(error) = write_last_decision(root, report) {
+        warn(
+            report,
+            format!("could not write last-decision.json: {error}; {DOCTOR_HINT}"),
+        );
+    }
+    if let Err(error) = append_history(root, report) {
+        eprintln!("warning: could not append to history.jsonl: {error}; {DOCTOR_HINT}");
+    }
 }
 
 fn load_state_for_decision(root: &Path) -> (Option<State>, Option<String>) {
@@ -1982,6 +2042,79 @@ mod tests {
             "{result:?}"
         );
         assert!(!state::last_decision_path(&root).exists());
+    }
+
+    #[test]
+    fn native_success_survives_unwritable_state_and_report() {
+        if std::process::Command::new("php")
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: php is not available");
+            return;
+        }
+        let temp = minimal_root();
+        let root = temp.path().canonicalize().expect("canonical root");
+        // Directories where the files should be make both writes fail.
+        std::fs::create_dir_all(state::state_path(&root)).expect("state dir");
+        std::fs::create_dir_all(state::last_decision_path(&root)).expect("report dir");
+        let mut config = upgrade_config(false, None);
+        config.force_native = true;
+
+        run_upgrade(root.clone(), config).expect("native success must not fail the run");
+
+        let history = state::read_history(&root, 1).expect("history");
+        let entry = history.last().expect("history entry");
+        assert_eq!(entry["outcome"]["kind"], serde_json::json!("native"));
+        assert_eq!(entry["state_updated"], serde_json::json!(false));
+        let warnings = entry["outcome"]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .map(|warning| warning.as_str().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("could not write state.json")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("could not write last-decision.json")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn record_state_failure_is_a_warning() {
+        let temp = minimal_root();
+        let root = temp.path().canonicalize().expect("canonical root");
+        std::fs::create_dir_all(state::state_path(&root)).expect("state dir");
+        let mut report = RunReport::new(
+            Operation::Upgrade,
+            false,
+            false,
+            false,
+            true,
+            true,
+            None,
+            Vec::new(),
+            decision::evaluate(&manifest(), None, None, None),
+            RunMetrics::default(),
+        );
+
+        record_state(
+            &root,
+            &mut report,
+            State::new(manifest(), Some(db_state("db"))),
+        );
+
+        assert!(!report.state_updated);
+        assert_eq!(report.outcome.warnings.len(), 1);
+        assert!(report.metrics.state_write_ms.is_some());
     }
 
     #[test]

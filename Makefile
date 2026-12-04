@@ -1,4 +1,4 @@
-.PHONY: build build-release test test-db check clippy fmt fmt-check php-lint ci clean
+.PHONY: build build-release test test-db check clippy fmt fmt-check php-lint deny ci clean
 
 # Same commands as .github/workflows/rust.yml; `make ci` reproduces the pipeline locally.
 
@@ -32,7 +32,12 @@ php-lint:
 test-db:
 	scripts/test-db.sh
 
-ci: fmt-check clippy php-lint test build-release
+# Advisories (vulnerabilities fail), licenses, bans and sources per deny.toml. Needs
+# cargo-deny (cargo install --locked cargo-deny).
+deny:
+	cargo deny --locked check
+
+ci: fmt-check clippy php-lint deny test build-release
 
 clean:
 	cargo clean

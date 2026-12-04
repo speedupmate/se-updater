@@ -59,6 +59,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check advisories, licenses and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

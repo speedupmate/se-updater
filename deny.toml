@@ -23,6 +23,8 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "Unicode-3.0",
     "Unlicense",
+    # foldhash (via serde_json >= 1.0.150)
+    "Zlib",
     "BSD-2-Clause",
     "CC0-1.0",
 ]

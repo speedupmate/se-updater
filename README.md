@@ -33,6 +33,8 @@ Estimates only; your numbers depend on the store, the runner and how often setup
 </p>
 </details>
 
+Changes per release: [CHANGELOG.md](CHANGELOG.md).
+
 ## What It Does
 
 It does not reimplement Magento setup patches. It decides whether setup work is needed. If work is needed, it delegates to native Magento. If no setup-relevant input changed and DB setup state still matches, it skips native Magento and replays native-identical output, colours included.

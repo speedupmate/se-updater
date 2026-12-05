@@ -175,6 +175,8 @@ pub(crate) fn default_upgrade_policy() -> plan::Policy {
 
 pub(crate) fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     let total_start = Instant::now();
+    // Before the lock: a wrong --root must not get a var/se-updater directory.
+    crate::manifest::validate_magento_root(&root)?;
     let (setup_lock, lock_wait_ms) = acquire_run_lock(&root, &config)?;
 
     let native_upgrade = NativeUpgrade {
@@ -1598,6 +1600,25 @@ mod tests {
         let notice = skip_notice(&report).expect("notice");
         assert!(notice.contains("was not run"), "{notice}");
         assert!(!notice.contains('\n'), "one line");
+    }
+
+    #[test]
+    fn non_magento_root_gets_no_var_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().canonicalize().expect("canonical root");
+
+        let result = run_upgrade(root.clone(), upgrade_config(true, None));
+        assert!(
+            matches!(result, Err(Error::NotMagentoRoot(_))),
+            "{result:?}"
+        );
+        let report = crate::doctor::run_doctor(&root, false);
+        assert!(!report.ok);
+
+        assert!(
+            !root.join("var").exists(),
+            "nothing may be created outside a Magento root"
+        );
     }
 
     #[test]

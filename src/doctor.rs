@@ -104,24 +104,40 @@ pub fn run_doctor(root: &Path, require_state: bool) -> DoctorReport {
         }
     };
 
-    let lock = match SetupLock::try_acquire(root) {
-        Ok(Some(lock)) => DoctorCheck::ok(format!("acquired {}", normalize_path(lock.path()))),
-        Ok(None) => {
-            let detail = format!(
-                "busy: another se-updater run holds {}",
-                normalize_path(&crate::lock::lock_path(root))
-            );
+    // Lock and writability checks create var/se-updater; only inside a Magento root.
+    let magento_root = crate::manifest::validate_magento_root(root);
+    let lock = match magento_root.as_ref().map(|()| SetupLock::try_acquire(root)) {
+        Err(error) => {
+            let detail = format!("not checked: {error}");
             issues.push(format!("lock: {detail}"));
             DoctorCheck::failed(detail)
         }
+        Ok(result) => match result {
+            Ok(Some(lock)) => DoctorCheck::ok(format!("acquired {}", normalize_path(lock.path()))),
+            Ok(None) => {
+                let detail = format!(
+                    "busy: another se-updater run holds {}",
+                    normalize_path(&crate::lock::lock_path(root))
+                );
+                issues.push(format!("lock: {detail}"));
+                DoctorCheck::failed(detail)
+            }
+            Err(error) => {
+                let detail = error.to_string();
+                issues.push(format!("lock: {detail}"));
+                DoctorCheck::failed(detail)
+            }
+        },
+    };
+
+    let runtime_writable = match &magento_root {
+        Ok(()) => check_runtime_writable(root, &mut issues),
         Err(error) => {
-            let detail = error.to_string();
-            issues.push(format!("lock: {detail}"));
+            let detail = format!("not checked: {error}");
+            issues.push(format!("runtime_writable: {detail}"));
             DoctorCheck::failed(detail)
         }
     };
-
-    let runtime_writable = check_runtime_writable(root, &mut issues);
     let php_payloads = check_php_payloads(root, &mut issues);
     let file_modes = check_file_modes(root, &mut issues);
     let php = check_php(&mut issues);

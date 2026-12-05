@@ -569,7 +569,8 @@ fn finalize_manifest(
     })
 }
 
-fn validate_magento_root(root: &Path) -> Result<()> {
+/// A Magento root has `bin/magento`. Checked before se-updater writes anything under the root.
+pub(crate) fn validate_magento_root(root: &Path) -> Result<()> {
     let marker = root.join("bin/magento");
     if marker.is_file() {
         return Ok(());

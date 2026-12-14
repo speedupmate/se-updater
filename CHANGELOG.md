@@ -4,6 +4,26 @@ All notable changes to se-updater are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- Symfony console flags after `--` that do not change the setup work (`-n`, `--no-interaction`,
+  `-v`, `-vv`, `-vvv`, `--verbose`, `--ansi`, `--no-ansi`, `-q`, `--quiet`, `--silent`) no longer
+  force native; they used to disable skip and selective runs. `--ansi` / `--no-ansi` set the
+  colour mode. Any other argument still runs native with `unsupported_native_args` (#9).
+- Quiet runs (`-- -q`): skip and selective runs print nothing. Anyone already passing `-q` moves
+  from native to the fast paths.
+
+### Fixed
+
+- A native run with `-- -q` recorded its empty output, so later skips replayed nothing. A quiet
+  native run now keeps the earlier recording.
+
+### Security
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
+
 ## [0.1.0] - 2026-12-05
 
 First release: a Magento-compliant accelerator for `bin/magento setup:upgrade` that skips the

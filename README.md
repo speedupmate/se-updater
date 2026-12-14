@@ -65,6 +65,8 @@ Selective and skip runs replay native-compatible output. Synthesis is checked by
 
 If any check fails or cannot be evaluated, it runs native Magento.
 
+The DB check compares the rows of `setup_module` (module, schema and data version) and the names in `patch_list`, plus the connection resource, database name and table prefix. It does not compare table structure with `db_schema.xml`. se-updater assumes the database is changed only by Magento: a database restored from a dump of another revision, or changed by hand (manual DDL), whose `setup_module` and `patch_list` still match is skipped, where native `setup:upgrade` would have reconciled it. After a restore or manual schema change, run `upgrade --force-native` (or `prime`) once; that run records the new baseline. This is a deliberate scope decision: a schema fingerprint was analysed and left out, because keeping table structure in line with its declaration is Magento's job, not the skip gate's.
+
 On a skip it still performs native side effects for the chosen generated-file mode: it flushes config cache, cleans cache types (a Redis fast path is used only when both the default and page cache frontends are explicit Redis frontends), and without `--keep-generated` cleans `generated/` and static output. Native fallback output is streamed live and cached per mode for replay. Cached output is dropped for the other mode whenever the manifest changes.
 
 ### Recurring Handlers
@@ -196,7 +198,7 @@ Run one native upgrade through se-updater to record trusted state (see [Initial 
 ./se-updater --root /path/to/magento upgrade --keep-generated
 ```
 
-To keep `bin/magento setup:upgrade` as the command, install the companion module `spmt/magento2-spmt-se-updater` (see [Through `bin/magento`](#through-binmagento-companion-module)).
+To keep `bin/magento setup:upgrade` as the command, install the companion module [`spmt/magento2-spmt-se-updater`](https://github.com/speedupmate/magento2-spmt-se-updater) (see [Through `bin/magento`](#through-binmagento-companion-module)).
 
 ## Development
 
@@ -280,6 +282,19 @@ target/release/se-updater --root /var/www/application upgrade --keep-generated
 
 Development build equivalent uses `target/debug/se-updater` with the same arguments.
 
+Arguments after `--` are for native `setup:upgrade`. Symfony console flags that do not change the setup work keep the fast paths, so a deploy tool's fixed argument list (for example ece-tools' `--keep-generated --ansi --no-interaction`) still skips:
+
+```bash
+target/release/se-updater --root /var/www/application upgrade --keep-generated -- --ansi --no-interaction
+```
+
+- `-n`, `--no-interaction`, `-v`, `-vv`, `-vvv`, `--verbose`: passed to native unchanged.
+- `--ansi`, `--no-ansi`: set the colour mode like `--color always|never` (the last one wins).
+- `-q`, `--quiet`, `--silent`: passed to native unchanged. A quiet skip or selective run writes nothing to stdout (side effects, report and exit code are the same). A quiet native run does not replace the recorded output that later skips replay; if there was none for that mode, the next run without `-q` runs native once to record it. `--explain` and `--dry-run` output is not suppressed.
+- Anything else, including Magento's own options (`--safe-mode`, `--data-restore`, `--dry-run`, ...), combined short flags (`-nq`) and `--verbose=N`: native runs, reason `unsupported_native_args`.
+
+Tokens match exactly. The list is the one the companion module accepts.
+
 Behavior:
 
 - If setup inputs, DB state, and recurring setup constraints allow it, native Magento's heavy upgrade execution is skipped.
@@ -310,7 +325,20 @@ Everything else (removals, updated libraries, themes, plugins, `magento2-library
 
 ### Through `bin/magento` (companion module)
 
-`packages/magento2-spmt-se-updater` (`Spmt_SeUpdater`) keeps the normal command: once installed, `bin/magento setup:upgrade [--keep-generated]` runs this binary, `--standard` runs Magento's own command, and options only Magento implements bypass se-updater. se-updater's native fallback sets `SE_UPDATER_NATIVE=1` on its `bin/magento setup:upgrade` child so the companion steps aside instead of looping. Build the binary with this guard before installing the companion.
+The companion module [`spmt/magento2-spmt-se-updater`](https://github.com/speedupmate/magento2-spmt-se-updater) (`Spmt_SeUpdater`, a separate repository) keeps the normal command: once installed, `bin/magento setup:upgrade [--keep-generated]` runs this binary, `--standard` runs Magento's own command, and options only Magento implements bypass se-updater. se-updater's native fallback sets `SE_UPDATER_NATIVE=1` on its `bin/magento setup:upgrade` child so the companion steps aside instead of looping.
+
+It is not on Packagist yet and has no tagged release, so add its repository and require the `main` branch:
+
+```bash
+composer config repositories.spmt-se-updater vcs https://github.com/speedupmate/magento2-spmt-se-updater
+composer require spmt/magento2-spmt-se-updater:dev-main
+vendor/bin/install-se-updater.php    # downloads the matching se-updater release binary
+bin/magento setup:upgrade
+```
+
+It needs PHP 8.1 or later and `symfony/console` / `symfony/process` 6.4 or 7.4. It has been tested on Magento Open Source 2.4.8-p2.
+
+It accepts `--keep-generated`, `--standard`, `-n`/`--no-interaction`, `-q`/`--quiet`/`--silent`, `-v`/`-vv`/`-vvv`/`--verbose`, `--ansi`/`--no-ansi` and `-h`/`--help`, so deploy tooling that calls `bin/magento setup:upgrade --keep-generated --ansi --no-interaction` still gets skips. Any other option runs Magento's own command unchanged. The companion's [README](https://github.com/speedupmate/magento2-spmt-se-updater#readme) covers binary lookup, trust checks and the installer options.
 
 ### Skip notice
 
@@ -446,7 +474,8 @@ Safe failure behavior is intentional:
 - Recurring profile invalid: native fallback.
 - Recurring bridge or selective executor failed: native fallback (state is not updated by the failed attempt).
 - Cached native output missing for the requested mode: native fallback to refresh it.
-- Unsupported extra native args: native fallback.
+- Unsupported extra native args (anything after `--` other than the flags listed under [Deployment Command](#deployment-command)): native fallback.
+- Not detected: schema drift with matching `setup_module` and `patch_list` (restored dump, manual DDL). Run `upgrade --force-native` once (see [Safety Model](#safety-model)).
 - Native Magento failed: se-updater exits with Magento's exit code and `state.json` is left unchanged.
 - Bookkeeping failed after the work was done (native succeeded, or a skip or selective run completed its side effects): rebuilding the manifest, probing the DB, writing `state.json` or writing the run report prints `warning: …` on stderr, is recorded in `outcome.warnings` where possible, and the run still exits 0. An unwritten `state.json` keeps the previous trusted state, so the next run decides against it (it either still matches or goes native).
 

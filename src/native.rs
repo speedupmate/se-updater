@@ -51,9 +51,68 @@ enum StreamTarget {
     Stderr,
 }
 
+/// How an argument passed after `--` affects the run. Exact token match only; keep the list in
+/// step with the companion's `SUPPORTED_OPTION_TOKENS` (magento2-spmt-se-updater).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeArgClass {
+    /// Does not change what setup:upgrade does or prints: `-n`, `--no-interaction`.
+    Neutral,
+    /// Verbosity; Magento's setup:upgrade output does not depend on it.
+    Verbosity,
+    /// `--ansi`: colour on. Mapped to the colour mode, not passed on.
+    Ansi,
+    /// `--no-ansi`: colour off. Mapped to the colour mode, not passed on.
+    NoAnsi,
+    /// Quiet: setup work is the same, stdout is empty.
+    Quiet,
+    /// Anything else: only Magento's own command can honour it, so the run goes native.
+    Unsupported,
+}
+
+pub fn classify_native_arg(arg: &str) -> NativeArgClass {
+    match arg {
+        "-n" | "--no-interaction" => NativeArgClass::Neutral,
+        "-v" | "-vv" | "-vvv" | "--verbose" => NativeArgClass::Verbosity,
+        "--ansi" => NativeArgClass::Ansi,
+        "--no-ansi" => NativeArgClass::NoAnsi,
+        "-q" | "--quiet" | "--silent" => NativeArgClass::Quiet,
+        _ => NativeArgClass::Unsupported,
+    }
+}
+
+/// Removes `--ansi` / `--no-ansi` from the native args and applies them to the colour mode
+/// (the last one wins). The native runner adds its own `--ansi` when colour is on.
+pub fn apply_colour_args(color: bool, args: Vec<String>) -> (bool, Vec<String>) {
+    let mut color = color;
+    let mut kept = Vec::with_capacity(args.len());
+    for arg in args {
+        match classify_native_arg(&arg) {
+            NativeArgClass::Ansi => color = true,
+            NativeArgClass::NoAnsi => color = false,
+            _ => kept.push(arg),
+        }
+    }
+    (color, kept)
+}
+
+/// True when the native args ask for no output (`-q`, `--quiet`, `--silent`).
+pub fn is_quiet(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| classify_native_arg(arg) == NativeArgClass::Quiet)
+}
+
 impl NativeUpgrade {
-    pub fn has_extra_args(&self) -> bool {
-        !self.extra_args.is_empty()
+    /// True when an argument after `--` is one only Magento's own command can honour.
+    pub fn has_unsupported_args(&self) -> bool {
+        self.extra_args
+            .iter()
+            .any(|arg| classify_native_arg(arg) == NativeArgClass::Unsupported)
+    }
+
+    /// True when the run must not write Magento's output to stdout (`-q`, `--quiet`,
+    /// `--silent`). Decided from the arguments, never from an empty capture.
+    pub fn is_quiet(&self) -> bool {
+        is_quiet(&self.extra_args)
     }
 
     pub fn command_preview(&self) -> Vec<String> {
@@ -443,14 +502,18 @@ mod tests {
         assert_eq!(args, ["bin/magento", "setup:upgrade", "--keep-generated"]);
     }
 
-    #[test]
-    fn command_preview_includes_keep_generated_before_extra_args() {
-        let upgrade = NativeUpgrade {
+    fn upgrade_with(args: &[&str]) -> NativeUpgrade {
+        NativeUpgrade {
             php: crate::php::PhpBinary::default(),
             keep_generated: true,
             color: false,
-            extra_args: vec!["--no-interaction".to_string()],
-        };
+            extra_args: args.iter().map(|arg| arg.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn command_preview_keeps_extra_args_in_order_after_keep_generated() {
+        let upgrade = upgrade_with(&["--no-interaction", "-vv", "-q"]);
 
         assert_eq!(
             upgrade.command_preview(),
@@ -459,22 +522,99 @@ mod tests {
                 "bin/magento",
                 "setup:upgrade",
                 "--keep-generated",
-                "--no-interaction"
+                "--no-interaction",
+                "-vv",
+                "-q"
             ]
         );
-        assert!(upgrade.has_extra_args());
+        assert!(!upgrade.has_unsupported_args());
+        assert!(upgrade.is_quiet());
     }
 
     #[test]
     fn no_extra_args_is_safe_for_skip_gate() {
-        let upgrade = NativeUpgrade {
-            php: crate::php::PhpBinary::default(),
-            keep_generated: false,
-            color: false,
-            extra_args: Vec::new(),
-        };
+        let upgrade = upgrade_with(&[]);
+        assert!(!upgrade.has_unsupported_args());
+        assert!(!upgrade.is_quiet());
+    }
 
-        assert!(!upgrade.has_extra_args());
+    #[test]
+    fn native_args_are_classified_by_exact_token() {
+        use NativeArgClass::*;
+        let table = [
+            ("-n", Neutral),
+            ("--no-interaction", Neutral),
+            ("-v", Verbosity),
+            ("-vv", Verbosity),
+            ("-vvv", Verbosity),
+            ("--verbose", Verbosity),
+            ("--ansi", Ansi),
+            ("--no-ansi", NoAnsi),
+            ("-q", Quiet),
+            ("--quiet", Quiet),
+            ("--silent", Quiet),
+            ("--verbose=2", Unsupported),
+            ("-nq", Unsupported),
+            ("-vvvv", Unsupported),
+            ("--safe-mode=1", Unsupported),
+            ("--data-restore", Unsupported),
+            ("--dry-run", Unsupported),
+            ("--keep-generated", Unsupported),
+            ("positional", Unsupported),
+            ("", Unsupported),
+        ];
+        for (arg, class) in table {
+            assert_eq!(classify_native_arg(arg), class, "{arg:?}");
+        }
+    }
+
+    #[test]
+    fn one_unsupported_arg_makes_the_run_unsupported() {
+        assert!(upgrade_with(&["--no-interaction", "--safe-mode=1"]).has_unsupported_args());
+        assert!(!upgrade_with(&["-n", "-v", "--verbose", "--silent"]).has_unsupported_args());
+        assert!(upgrade_with(&["--quiet"]).is_quiet());
+        assert!(
+            !upgrade_with(&["-nq"]).is_quiet(),
+            "combined short flags are unsupported"
+        );
+    }
+
+    #[test]
+    fn colour_args_set_the_colour_mode_and_are_removed() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            apply_colour_args(false, args(&["--ansi", "--no-interaction"])),
+            (true, args(&["--no-interaction"]))
+        );
+        assert_eq!(
+            apply_colour_args(true, args(&["--no-ansi"])),
+            (false, Vec::new()),
+            "--no-ansi beats --color always"
+        );
+        assert_eq!(
+            apply_colour_args(false, args(&["--no-ansi", "-n", "--ansi"])),
+            (true, args(&["-n"])),
+            "last one wins"
+        );
+        assert_eq!(
+            apply_colour_args(true, args(&["--safe-mode=1"])),
+            (true, args(&["--safe-mode=1"]))
+        );
+    }
+
+    #[test]
+    fn mapped_ansi_is_not_passed_twice() {
+        let (color, extra_args) =
+            apply_colour_args(false, vec!["--ansi".into(), "--no-interaction".into()]);
+        let upgrade = NativeUpgrade {
+            color,
+            extra_args,
+            ..upgrade_with(&[])
+        };
+        let preview = upgrade.command_preview();
+        assert_eq!(preview.iter().filter(|arg| *arg == "--ansi").count(), 1);
+        assert_eq!(preview.last().map(String::as_str), Some("--no-interaction"));
     }
 
     #[test]

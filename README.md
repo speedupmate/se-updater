@@ -196,7 +196,7 @@ Run one native upgrade through se-updater to record trusted state (see [Initial 
 ./se-updater --root /path/to/magento upgrade --keep-generated
 ```
 
-To keep `bin/magento setup:upgrade` as the command, install the companion module `spmt/magento2-spmt-se-updater` (see [Through `bin/magento`](#through-binmagento-companion-module)).
+To keep `bin/magento setup:upgrade` as the command, install the companion module [`spmt/magento2-spmt-se-updater`](https://github.com/speedupmate/magento2-spmt-se-updater) (see [Through `bin/magento`](#through-binmagento-companion-module)).
 
 ## Development
 
@@ -310,7 +310,20 @@ Everything else (removals, updated libraries, themes, plugins, `magento2-library
 
 ### Through `bin/magento` (companion module)
 
-`packages/magento2-spmt-se-updater` (`Spmt_SeUpdater`) keeps the normal command: once installed, `bin/magento setup:upgrade [--keep-generated]` runs this binary, `--standard` runs Magento's own command, and options only Magento implements bypass se-updater. se-updater's native fallback sets `SE_UPDATER_NATIVE=1` on its `bin/magento setup:upgrade` child so the companion steps aside instead of looping. Build the binary with this guard before installing the companion.
+The companion module [`spmt/magento2-spmt-se-updater`](https://github.com/speedupmate/magento2-spmt-se-updater) (`Spmt_SeUpdater`, a separate repository) keeps the normal command: once installed, `bin/magento setup:upgrade [--keep-generated]` runs this binary, `--standard` runs Magento's own command, and options only Magento implements bypass se-updater. se-updater's native fallback sets `SE_UPDATER_NATIVE=1` on its `bin/magento setup:upgrade` child so the companion steps aside instead of looping.
+
+It is not on Packagist yet and has no tagged release, so add its repository and require the `main` branch:
+
+```bash
+composer config repositories.spmt-se-updater vcs https://github.com/speedupmate/magento2-spmt-se-updater
+composer require spmt/magento2-spmt-se-updater:dev-main
+vendor/bin/install-se-updater.php    # downloads the matching se-updater release binary
+bin/magento setup:upgrade
+```
+
+It needs PHP 8.1 or later and `symfony/console` / `symfony/process` 6.4 or 7.4. It has been tested on Magento Open Source 2.4.8-p2.
+
+It accepts `--keep-generated`, `--standard`, `-n`/`--no-interaction`, `-q`/`--quiet`/`--silent`, `-v`/`-vv`/`-vvv`/`--verbose`, `--ansi`/`--no-ansi` and `-h`/`--help`, so deploy tooling that calls `bin/magento setup:upgrade --keep-generated --ansi --no-interaction` still gets skips. Any other option runs Magento's own command unchanged. The companion's [README](https://github.com/speedupmate/magento2-spmt-se-updater#readme) covers binary lookup, trust checks and the installer options.
 
 ### Skip notice
 

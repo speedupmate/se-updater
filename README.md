@@ -65,6 +65,8 @@ Selective and skip runs replay native-compatible output. Synthesis is checked by
 
 If any check fails or cannot be evaluated, it runs native Magento.
 
+The DB check compares the rows of `setup_module` (module, schema and data version) and the names in `patch_list`, plus the connection resource, database name and table prefix. It does not compare table structure with `db_schema.xml`. se-updater assumes the database is changed only by Magento: a database restored from a dump of another revision, or changed by hand (manual DDL), whose `setup_module` and `patch_list` still match is skipped, where native `setup:upgrade` would have reconciled it. After a restore or manual schema change, run `upgrade --force-native` (or `prime`) once; that run records the new baseline. This is a deliberate scope decision: a schema fingerprint was analysed and left out, because keeping table structure in line with its declaration is Magento's job, not the skip gate's.
+
 On a skip it still performs native side effects for the chosen generated-file mode: it flushes config cache, cleans cache types (a Redis fast path is used only when both the default and page cache frontends are explicit Redis frontends), and without `--keep-generated` cleans `generated/` and static output. Native fallback output is streamed live and cached per mode for replay. Cached output is dropped for the other mode whenever the manifest changes.
 
 ### Recurring Handlers
@@ -460,6 +462,7 @@ Safe failure behavior is intentional:
 - Recurring bridge or selective executor failed: native fallback (state is not updated by the failed attempt).
 - Cached native output missing for the requested mode: native fallback to refresh it.
 - Unsupported extra native args: native fallback.
+- Not detected: schema drift with matching `setup_module` and `patch_list` (restored dump, manual DDL). Run `upgrade --force-native` once (see [Safety Model](#safety-model)).
 - Native Magento failed: se-updater exits with Magento's exit code and `state.json` is left unchanged.
 - Bookkeeping failed after the work was done (native succeeded, or a skip or selective run completed its side effects): rebuilding the manifest, probing the DB, writing `state.json` or writing the run report prints `warning: …` on stderr, is recorded in `outcome.warnings` where possible, and the run still exits 0. An unwritten `state.json` keeps the previous trusted state, so the next run decides against it (it either still matches or goes native).
 

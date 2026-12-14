@@ -282,6 +282,18 @@ target/release/se-updater --root /var/www/application upgrade --keep-generated
 
 Development build equivalent uses `target/debug/se-updater` with the same arguments.
 
+Arguments after `--` are for native `setup:upgrade`. Symfony console flags that do not change the setup work keep the fast paths, so a deploy tool's fixed argument list (for example ece-tools' `--keep-generated --ansi --no-interaction`) still skips:
+
+```bash
+target/release/se-updater --root /var/www/application upgrade --keep-generated -- --ansi --no-interaction
+```
+
+- `-n`, `--no-interaction`, `-v`, `-vv`, `-vvv`, `--verbose`: passed to native unchanged.
+- `--ansi`, `--no-ansi`: set the colour mode like `--color always|never` (the last one wins).
+- Anything else, including Magento's own options (`--safe-mode`, `--data-restore`, `--dry-run`, ...), combined short flags (`-nq`) and `--verbose=N`: native runs, reason `unsupported_native_args`.
+
+Tokens match exactly. The list is the one the companion module accepts.
+
 Behavior:
 
 - If setup inputs, DB state, and recurring setup constraints allow it, native Magento's heavy upgrade execution is skipped.
@@ -461,7 +473,7 @@ Safe failure behavior is intentional:
 - Recurring profile invalid: native fallback.
 - Recurring bridge or selective executor failed: native fallback (state is not updated by the failed attempt).
 - Cached native output missing for the requested mode: native fallback to refresh it.
-- Unsupported extra native args: native fallback.
+- Unsupported extra native args (anything after `--` other than the flags listed under [Deployment Command](#deployment-command)): native fallback.
 - Not detected: schema drift with matching `setup_module` and `patch_list` (restored dump, manual DDL). Run `upgrade --force-native` once (see [Safety Model](#safety-model)).
 - Native Magento failed: se-updater exits with Magento's exit code and `state.json` is left unchanged.
 - Bookkeeping failed after the work was done (native succeeded, or a skip or selective run completed its side effects): rebuilding the manifest, probing the DB, writing `state.json` or writing the run report prints `warning: …` on stderr, is recorded in `outcome.warnings` where possible, and the run still exits 0. An unwritten `state.json` keeps the previous trusted state, so the next run decides against it (it either still matches or goes native).

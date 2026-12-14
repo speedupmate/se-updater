@@ -168,8 +168,28 @@ pub(crate) fn default_upgrade_policy() -> plan::Policy {
         allow_selective: true,
         monitor: false,
         force_native: false,
-        has_extra_args: false,
+        has_unsupported_args: false,
         keep_generated: false,
+    }
+}
+
+/// Policy for an `upgrade` or `prime` run.
+fn run_policy(config: &RunConfig, native_upgrade: &NativeUpgrade) -> plan::Policy {
+    plan::Policy {
+        allow_selective: config.allow_selective,
+        monitor: config.monitor,
+        force_native: config.force_native,
+        has_unsupported_args: native_upgrade.has_unsupported_args(),
+        keep_generated: config.keep_generated,
+    }
+}
+
+fn native_upgrade_for(config: &RunConfig) -> NativeUpgrade {
+    NativeUpgrade {
+        php: php::binary(),
+        keep_generated: config.keep_generated,
+        color: config.color,
+        extra_args: config.native_args.clone(),
     }
 }
 
@@ -179,19 +199,8 @@ pub(crate) fn run_upgrade(root: PathBuf, config: RunConfig) -> Result<()> {
     crate::manifest::validate_magento_root(&root)?;
     let (setup_lock, lock_wait_ms) = acquire_run_lock(&root, &config)?;
 
-    let native_upgrade = NativeUpgrade {
-        php: php::binary(),
-        keep_generated: config.keep_generated,
-        color: config.color,
-        extra_args: config.native_args.clone(),
-    };
-    let policy = plan::Policy {
-        allow_selective: config.allow_selective,
-        monitor: config.monitor,
-        force_native: config.force_native,
-        has_extra_args: native_upgrade.has_extra_args(),
-        keep_generated: config.keep_generated,
-    };
+    let native_upgrade = native_upgrade_for(&config);
+    let policy = run_policy(&config, &native_upgrade);
 
     let mut gathered = gather_and_decide(&root, &policy)?;
     gathered.metrics.lock_wait_ms = Some(lock_wait_ms);
@@ -819,13 +828,7 @@ mod tests {
     }
 
     fn policy(config: &RunConfig) -> plan::Policy {
-        plan::Policy {
-            allow_selective: config.allow_selective,
-            monitor: config.monitor,
-            force_native: config.force_native,
-            has_extra_args: !config.native_args.is_empty(),
-            keep_generated: config.keep_generated,
-        }
+        run_policy(config, &native_upgrade_for(config))
     }
 
     fn no_gate() -> plan::GateView<'static> {
@@ -900,6 +903,31 @@ mod tests {
             Row {
                 name: "force_native",
                 config: with(&|c| c.force_native = true),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: plan::Execute::Native,
+                planned: PlannedPath::Native,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "output-neutral native args (ece-tools)",
+                config: with(&|c| {
+                    c.native_args = vec!["--no-interaction".to_string(), "-vvv".to_string()]
+                }),
+                state: &fixture.state,
+                db: Some(&fixture.db),
+                plan: &fixture.plan,
+                execute: selective.clone(),
+                planned: PlannedPath::Selective,
+                fallbacks: vec![],
+            },
+            Row {
+                name: "neutral args plus one unsupported arg",
+                config: with(&|c| {
+                    c.native_args =
+                        vec!["--no-interaction".to_string(), "--safe-mode=1".to_string()]
+                }),
                 state: &fixture.state,
                 db: Some(&fixture.db),
                 plan: &fixture.plan,
@@ -1157,6 +1185,13 @@ mod tests {
             explained(&config, Some(&fixture.db), &plan).decision.reason
                 != DecisionReason::ManifestChangeExplained,
             "extra native args"
+        );
+        let mut config = fixture.config();
+        config.native_args = vec!["-n".to_string(), "--verbose".to_string()];
+        assert_eq!(
+            explained(&config, Some(&fixture.db), &plan).decision.reason,
+            DecisionReason::ManifestChangeExplained,
+            "output-neutral native args keep the explained skip"
         );
         assert!(
             explained(&fixture.config(), Some(&db_state("other")), &plan)

@@ -20,19 +20,19 @@ pub struct Policy {
     pub allow_selective: bool,
     pub monitor: bool,
     pub force_native: bool,
-    pub has_extra_args: bool,
+    pub has_unsupported_args: bool,
     pub keep_generated: bool,
 }
 
 impl Policy {
-    /// Monitor, forced native and unmapped native arguments never take a fast path.
+    /// Monitor, forced native and unsupported native arguments never take a fast path.
     fn fast_paths_allowed(&self) -> bool {
-        self.allow_selective && !self.monitor && !self.force_native && !self.has_extra_args
+        self.allow_selective && !self.monitor && !self.force_native && !self.has_unsupported_args
     }
 
     /// The recurring gate only runs when a skip is still possible.
     pub fn runs_recurring_gate(&self) -> bool {
-        !self.force_native && !self.has_extra_args
+        !self.force_native && !self.has_unsupported_args
     }
 }
 
@@ -47,7 +47,7 @@ pub fn base_decision(
 ) -> Decision {
     if policy.force_native {
         decision::forced_native(manifest, state, db_state, db_error)
-    } else if policy.has_extra_args {
+    } else if policy.has_unsupported_args {
         decision::unsupported_native_args(manifest, state, db_state, db_error)
     } else if state_invalid {
         decision::state_invalid(manifest, db_state, db_error)
@@ -59,7 +59,7 @@ pub fn base_decision(
 /// Whether gathering should build the changed plan (it reads module files).
 pub fn wants_changed_plan(policy: &Policy, state_invalid: bool, decision: &Decision) -> bool {
     !policy.force_native
-        && !policy.has_extra_args
+        && !policy.has_unsupported_args
         && !state_invalid
         && decision.reason == DecisionReason::ManifestChanged
 }

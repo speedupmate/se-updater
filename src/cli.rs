@@ -1,5 +1,6 @@
 //! Command-line interface: clap definitions and the run configuration they produce.
 
+use crate::native::apply_colour_args;
 use crate::report::Operation;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -103,6 +104,9 @@ pub(crate) struct UpgradeCommand {
     #[arg(long, value_name = "SECONDS")]
     pub(crate) lock_timeout: Option<u64>,
 
+    /// Arguments for native `setup:upgrade`, after `--`. `-n`/`--no-interaction`, `-v`/`-vv`/
+    /// `-vvv`/`--verbose` and `--ansi`/`--no-ansi` keep the fast paths; any other argument
+    /// runs native.
     #[arg(last = true)]
     pub(crate) native_args: Vec<String>,
 }
@@ -123,6 +127,9 @@ pub(crate) struct PrimeCommand {
     #[arg(long)]
     pub(crate) dry_run: bool,
 
+    /// Arguments for native `setup:upgrade`, after `--`. `-n`/`--no-interaction`, `-v`/`-vv`/
+    /// `-vvv`/`--verbose` and `--ansi`/`--no-ansi` keep the fast paths; any other argument
+    /// runs native.
     #[arg(last = true)]
     pub(crate) native_args: Vec<String>,
 }
@@ -206,6 +213,7 @@ pub(crate) struct RunConfig {
 /// Prime always runs native Magento and never takes the selective path, so the state it
 /// records is a trusted native baseline.
 pub(crate) fn prime_run_config(command: PrimeCommand, color: bool) -> RunConfig {
+    let (color, native_args) = apply_colour_args(color, command.native_args);
     RunConfig {
         operation: Operation::Prime,
         color,
@@ -217,11 +225,12 @@ pub(crate) fn prime_run_config(command: PrimeCommand, color: bool) -> RunConfig 
         allow_selective: false,
         lock_timeout: command.lock_timeout,
         skip_notice: false,
-        native_args: command.native_args,
+        native_args,
     }
 }
 
 pub(crate) fn upgrade_run_config(command: UpgradeCommand, color: bool) -> RunConfig {
+    let (color, native_args) = apply_colour_args(color, command.native_args);
     RunConfig {
         operation: Operation::Upgrade,
         color,
@@ -236,6 +245,6 @@ pub(crate) fn upgrade_run_config(command: UpgradeCommand, color: bool) -> RunCon
             use std::io::IsTerminal;
             std::io::stderr().is_terminal()
         }),
-        native_args: command.native_args,
+        native_args,
     }
 }

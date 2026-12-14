@@ -105,8 +105,8 @@ pub(crate) struct UpgradeCommand {
     pub(crate) lock_timeout: Option<u64>,
 
     /// Arguments for native `setup:upgrade`, after `--`. `-n`/`--no-interaction`, `-v`/`-vv`/
-    /// `-vvv`/`--verbose` and `--ansi`/`--no-ansi` keep the fast paths; any other argument
-    /// runs native.
+    /// `-vvv`/`--verbose`, `-q`/`--quiet`/`--silent` and `--ansi`/`--no-ansi` keep the fast
+    /// paths; any other argument runs native.
     #[arg(last = true)]
     pub(crate) native_args: Vec<String>,
 }
@@ -128,8 +128,8 @@ pub(crate) struct PrimeCommand {
     pub(crate) dry_run: bool,
 
     /// Arguments for native `setup:upgrade`, after `--`. `-n`/`--no-interaction`, `-v`/`-vv`/
-    /// `-vvv`/`--verbose` and `--ansi`/`--no-ansi` keep the fast paths; any other argument
-    /// runs native.
+    /// `-vvv`/`--verbose`, `-q`/`--quiet`/`--silent` and `--ansi`/`--no-ansi` keep the fast
+    /// paths; any other argument runs native.
     #[arg(last = true)]
     pub(crate) native_args: Vec<String>,
 }

@@ -494,6 +494,9 @@ fn complete_fast_path(
         record_state(context.root, report, state);
     }
     finish_report(context.root, report, context.total_start);
+    if crate::native::is_quiet(&context.config.native_args) {
+        return;
+    }
     if context.config.keep_generated {
         replay_native_output(output, context.config.color);
     } else {
@@ -538,10 +541,11 @@ pub(crate) fn run_native_path(
         record_state(
             root,
             report,
-            State::new_with_native_output(
+            State::new_after_native(
                 successful_manifest,
                 successful_db_state,
-                native_output,
+                // A quiet run printed nothing; keep the earlier recording as the replay source.
+                (!native_upgrade.is_quiet()).then_some(native_output),
                 previous_state,
             )
             .with_baselines(baselines),
@@ -913,7 +917,11 @@ mod tests {
             Row {
                 name: "output-neutral native args (ece-tools)",
                 config: with(&|c| {
-                    c.native_args = vec!["--no-interaction".to_string(), "-vvv".to_string()]
+                    c.native_args = vec![
+                        "--no-interaction".to_string(),
+                        "-vvv".to_string(),
+                        "-q".to_string(),
+                    ]
                 }),
                 state: &fixture.state,
                 db: Some(&fixture.db),

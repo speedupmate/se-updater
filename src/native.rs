@@ -95,16 +95,24 @@ pub fn apply_colour_args(color: bool, args: Vec<String>) -> (bool, Vec<String>) 
     (color, kept)
 }
 
+/// True when the native args ask for no output (`-q`, `--quiet`, `--silent`).
+pub fn is_quiet(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| classify_native_arg(arg) == NativeArgClass::Quiet)
+}
+
 impl NativeUpgrade {
-    /// True when an argument after `--` is one only Magento's own command can honour. Quiet
-    /// args still count until quiet replay exists.
+    /// True when an argument after `--` is one only Magento's own command can honour.
     pub fn has_unsupported_args(&self) -> bool {
-        self.extra_args.iter().any(|arg| {
-            matches!(
-                classify_native_arg(arg),
-                NativeArgClass::Unsupported | NativeArgClass::Quiet
-            )
-        })
+        self.extra_args
+            .iter()
+            .any(|arg| classify_native_arg(arg) == NativeArgClass::Unsupported)
+    }
+
+    /// True when the run must not write Magento's output to stdout (`-q`, `--quiet`,
+    /// `--silent`). Decided from the arguments, never from an empty capture.
+    pub fn is_quiet(&self) -> bool {
+        is_quiet(&self.extra_args)
     }
 
     pub fn command_preview(&self) -> Vec<String> {
@@ -505,7 +513,7 @@ mod tests {
 
     #[test]
     fn command_preview_keeps_extra_args_in_order_after_keep_generated() {
-        let upgrade = upgrade_with(&["--no-interaction", "-vv"]);
+        let upgrade = upgrade_with(&["--no-interaction", "-vv", "-q"]);
 
         assert_eq!(
             upgrade.command_preview(),
@@ -515,16 +523,19 @@ mod tests {
                 "setup:upgrade",
                 "--keep-generated",
                 "--no-interaction",
-                "-vv"
+                "-vv",
+                "-q"
             ]
         );
         assert!(!upgrade.has_unsupported_args());
+        assert!(upgrade.is_quiet());
     }
 
     #[test]
     fn no_extra_args_is_safe_for_skip_gate() {
         let upgrade = upgrade_with(&[]);
         assert!(!upgrade.has_unsupported_args());
+        assert!(!upgrade.is_quiet());
     }
 
     #[test]
@@ -560,10 +571,11 @@ mod tests {
     #[test]
     fn one_unsupported_arg_makes_the_run_unsupported() {
         assert!(upgrade_with(&["--no-interaction", "--safe-mode=1"]).has_unsupported_args());
-        assert!(!upgrade_with(&["-n", "-v", "--verbose"]).has_unsupported_args());
+        assert!(!upgrade_with(&["-n", "-v", "--verbose", "--silent"]).has_unsupported_args());
+        assert!(upgrade_with(&["--quiet"]).is_quiet());
         assert!(
-            upgrade_with(&["-q"]).has_unsupported_args(),
-            "quiet is not supported yet"
+            !upgrade_with(&["-nq"]).is_quiet(),
+            "combined short flags are unsupported"
         );
     }
 

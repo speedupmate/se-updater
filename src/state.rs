@@ -68,16 +68,30 @@ impl State {
         native_output: NativeOutput,
         previous_state: Option<&State>,
     ) -> Self {
-        // Cached output for the other generated-file mode is only valid for the manifest it was
-        // captured against. After a manifest change it would replay an outdated module list.
+        Self::new_after_native(manifest, db_state, Some(native_output), previous_state)
+    }
+
+    /// State after a successful native run. `native_output` is `None` when the run's output is
+    /// not a replay source (a quiet run printed nothing): earlier recordings are carried forward
+    /// while the manifest is unchanged, and a mode without one goes native again to record it.
+    pub fn new_after_native(
+        manifest: Manifest,
+        db_state: Option<DbState>,
+        native_output: Option<NativeOutput>,
+        previous_state: Option<&State>,
+    ) -> Self {
+        // Cached output is only valid for the manifest it was captured against. After a
+        // manifest change it would replay an outdated module list.
         let mut outputs = previous_state
             .filter(|previous| {
                 previous.last_success_manifest.manifest_hash == manifest.manifest_hash
             })
             .map(Self::native_outputs_for_carry_forward)
             .unwrap_or_default();
-        outputs.retain(|output| output.keep_generated != native_output.keep_generated);
-        outputs.push(native_output);
+        if let Some(native_output) = native_output {
+            outputs.retain(|output| output.keep_generated != native_output.keep_generated);
+            outputs.push(native_output);
+        }
         outputs.sort_by_key(|output| output.keep_generated);
 
         Self {
@@ -403,6 +417,31 @@ mod tests {
             Some("synthesized")
         );
         assert!(next.last_success_recurring_plan.is_some());
+    }
+
+    #[test]
+    fn quiet_native_run_keeps_the_previous_recording() {
+        let previous = state_with_outputs("same", &[true, false]);
+
+        let next = State::new_after_native(manifest("same"), None, None, Some(&previous));
+
+        assert_eq!(
+            next.native_output_for(true).map(|o| o.stdout.as_str()),
+            Some("old true"),
+            "a quiet run printed nothing; that must not become the replay source"
+        );
+        assert!(next.native_output_for(false).is_some());
+    }
+
+    #[test]
+    fn quiet_native_run_without_a_usable_recording_stores_none() {
+        let previous = state_with_outputs("old", &[true]);
+
+        let next = State::new_after_native(manifest("new"), None, None, Some(&previous));
+        assert!(next.native_output_for(true).is_none());
+
+        let first = State::new_after_native(manifest("new"), None, None, None);
+        assert!(first.last_success_native_outputs.is_empty());
     }
 
     #[test]

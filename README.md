@@ -290,6 +290,7 @@ target/release/se-updater --root /var/www/application upgrade --keep-generated -
 
 - `-n`, `--no-interaction`, `-v`, `-vv`, `-vvv`, `--verbose`: passed to native unchanged.
 - `--ansi`, `--no-ansi`: set the colour mode like `--color always|never` (the last one wins).
+- `-q`, `--quiet`, `--silent`: passed to native unchanged. A quiet skip or selective run writes nothing to stdout (side effects, report and exit code are the same). A quiet native run does not replace the recorded output that later skips replay; if there was none for that mode, the next run without `-q` runs native once to record it. `--explain` and `--dry-run` output is not suppressed.
 - Anything else, including Magento's own options (`--safe-mode`, `--data-restore`, `--dry-run`, ...), combined short flags (`-nq`) and `--verbose=N`: native runs, reason `unsupported_native_args`.
 
 Tokens match exactly. The list is the one the companion module accepts.

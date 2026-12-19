@@ -241,44 +241,129 @@ fn table_helpers() {
         "parent_entity",
         "entity_id INT UNSIGNED NOT NULL PRIMARY KEY",
     );
-    fixture.create_table(
-        "child_link",
-        "link_id INT UNSIGNED NOT NULL PRIMARY KEY, entity_id INT UNSIGNED NOT NULL",
-    );
-    let prefix = fixture.prefix.clone();
-
     let exists = |name: &str| call(&fixture, "", "se_updater_table_exists", json!([name]));
     assert_eq!(exists("parent_entity"), json!(true));
     assert_eq!(exists("missing_table"), json!(false));
-    assert_eq!(
-        call(
-            &fixture,
-            "",
-            "se_updater_column_is_primary",
-            json!(["child_link", "link_id"])
-        ),
-        json!(true)
+}
+
+/// A MetadataPool stub: `entity` resolves to the fixture's prefixed `table` and `identifier`.
+fn metadata_stub(fixture: &Fixture, table: &str, identifier: &str) -> String {
+    format!(
+        r#"
+final class SeUpdaterTestMetadata {{
+    public function getEntityTable() {{ return '{prefix}{table}'; }}
+    public function getIdentifierField() {{ return '{identifier}'; }}
+}}
+final class SeUpdaterTestPool {{
+    public function getMetadata($entity) {{ return new SeUpdaterTestMetadata(); }}
+}}
+final class SeUpdaterTestObjectManager {{
+    public function get($type) {{ return new SeUpdaterTestPool(); }}
+}}
+function se_updater_test_external_fk(PDO $pdo, string $prefix, array $groups): array {{
+    return se_updater_external_fk_predicate($pdo, $prefix, new SeUpdaterTestObjectManager(), $groups);
+}}
+"#,
+        prefix = fixture.prefix
+    )
+}
+
+fn external_fk(fixture: &Fixture, stub: &str) -> Value {
+    call(
+        fixture,
+        stub,
+        "se_updater_test_external_fk",
+        json!([[{
+            "entity": "Magento\\Catalog\\Api\\Data\\ProductInterface",
+            "relations": [["link", "product_id"]]
+        }]]),
+    )
+}
+
+/// Open Source: `entity_id` is the primary key; native adds `link -> entity` when missing.
+#[test]
+#[ignore = "MySQL-backed: run `make test-db`"]
+fn external_fk_predicate_primary_identifier() {
+    let db = test_db();
+    let mut fixture = db.fixture(false);
+    fixture.create_table("entity", "entity_id INT UNSIGNED NOT NULL PRIMARY KEY");
+    fixture.create_table(
+        "link",
+        "link_id INT UNSIGNED NOT NULL PRIMARY KEY, product_id INT UNSIGNED NOT NULL",
     );
-    assert_eq!(
-        call(
-            &fixture,
-            "",
-            "se_updater_column_is_primary",
-            json!(["child_link", "entity_id"])
-        ),
-        json!(false)
+    let p = fixture.prefix.clone();
+    let stub = metadata_stub(&fixture, "entity", "entity_id");
+
+    assert_result(
+        &external_fk(&fixture, &stub),
+        "requires_native",
+        &format!("missing FK {p}link.product_id -> {p}entity"),
     );
-    let fk = || {
-        call(
-            &fixture,
-            "",
-            "se_updater_fk_exists",
-            json!(["child_link", "entity_id", "parent_entity", "entity_id"]),
-        )
-    };
-    assert_eq!(fk(), json!(false));
     fixture.exec(&[&format!(
-        "ALTER TABLE {{p}}child_link ADD CONSTRAINT {prefix}fk FOREIGN KEY (entity_id) REFERENCES {{p}}parent_entity (entity_id)"
+        "ALTER TABLE {{p}}link ADD CONSTRAINT {p}fk_link FOREIGN KEY (product_id) REFERENCES {{p}}entity (entity_id)"
     )]);
-    assert_eq!(fk(), json!(true));
+    assert_result(
+        &external_fk(&fixture, &stub),
+        "predicate_skip",
+        "1 external FK constraints already exist",
+    );
+}
+
+/// Commerce Content Staging: `row_id` is the primary key, `entity_id` references the sequence
+/// table, and native keeps external columns pointed at the sequence table instead.
+#[test]
+#[ignore = "MySQL-backed: run `make test-db`"]
+fn external_fk_predicate_staging_identifier() {
+    let db = test_db();
+    let mut fixture = db.fixture(false);
+    fixture.create_table(
+        "sequence",
+        "sequence_value INT UNSIGNED NOT NULL PRIMARY KEY",
+    );
+    fixture.create_table(
+        "entity",
+        "row_id INT UNSIGNED NOT NULL PRIMARY KEY, entity_id INT UNSIGNED NOT NULL, KEY (entity_id)",
+    );
+    fixture.create_table(
+        "link",
+        "link_id INT UNSIGNED NOT NULL PRIMARY KEY, product_id INT UNSIGNED NOT NULL",
+    );
+    let p = fixture.prefix.clone();
+    let stub = metadata_stub(&fixture, "entity", "entity_id");
+
+    assert_result(
+        &external_fk(&fixture, &stub),
+        "unknown",
+        &format!("non-primary entity identifier without foreign keys is not certified: {p}entity.entity_id"),
+    );
+
+    fixture.exec(&[&format!(
+        "ALTER TABLE {{p}}entity ADD CONSTRAINT {p}fk_seq FOREIGN KEY (entity_id) REFERENCES {{p}}sequence (sequence_value)"
+    )]);
+    assert_result(
+        &external_fk(&fixture, &stub),
+        "requires_native",
+        &format!("missing FK {p}link.product_id -> {p}sequence"),
+    );
+
+    fixture.exec(&[&format!(
+        "ALTER TABLE {{p}}link ADD CONSTRAINT {p}fk_link_seq FOREIGN KEY (product_id) REFERENCES {{p}}sequence (sequence_value)"
+    )]);
+    assert_result(
+        &external_fk(&fixture, &stub),
+        "predicate_skip",
+        "1 external FK constraints already exist",
+    );
+
+    // An Open Source-style FK left on the entity table is dropped by native: not a no-op.
+    fixture.exec(&[&format!(
+        "ALTER TABLE {{p}}link ADD CONSTRAINT {p}fk_link_entity FOREIGN KEY (product_id) REFERENCES {{p}}entity (entity_id)"
+    )]);
+    assert_result(
+        &external_fk(&fixture, &stub),
+        "requires_native",
+        &format!(
+            "FK {p}link.product_id -> {p}entity is dropped by native setup for non-primary identifier entity_id"
+        ),
+    );
 }

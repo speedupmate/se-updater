@@ -17,6 +17,12 @@ All notable changes to se-updater are documented here. The format follows
 
 ### Fixed
 
+- Catalog foreign-key recurring handlers (`external_fk_constraints_exist`, nine Magento modules)
+  can be proven clean on Adobe Commerce with Content Staging, where `entity_id` is not the primary
+  key: the check now mirrors native `ExternalFKSetup`, which points external columns at the
+  sequence table there. They used to report `unknown` and force native (#16).
+- The same predicate added the table prefix twice to the entity table, so on installs with a
+  table prefix those handlers always forced native.
 - A native run with `-- -q` recorded its empty output, so later skips replayed nothing. A quiet
   native run now keeps the earlier recording.
 

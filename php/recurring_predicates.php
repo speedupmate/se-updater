@@ -1,7 +1,8 @@
 <?php
 // Recurring planner predicates that need only PDO and the filesystem (plus static Magento /
-// Composer registries). Moved unchanged from recurring_plan.php so they can be tested against a
-// MySQL fixture; src/recurring.rs assembles this file in front of the planner.
+// Composer registries, or an object manager passed in by the caller). Kept out of
+// recurring_plan.php so they can be tested against a MySQL fixture; src/recurring.rs assembles
+// this file in front of the planner.
 
 function se_updater_table_exists(PDO $pdo, string $prefix, string $name): bool {
     $stmt = $pdo->prepare('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?');
@@ -13,22 +14,6 @@ function se_updater_physical_table_exists(PDO $pdo, string $name): bool {
     $stmt = $pdo->prepare('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?');
     $stmt->execute([$name]);
     return (bool)$stmt->fetchColumn();
-}
-
-function se_updater_column_is_primary(PDO $pdo, string $prefix, string $table, string $column): bool {
-    $stmt = $pdo->prepare('SELECT COLUMN_KEY FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?');
-    $stmt->execute([$prefix . $table, $column]);
-    return (string)$stmt->fetchColumn() === 'PRI';
-}
-
-function se_updater_fk_exists(PDO $pdo, string $prefix, string $externalTable, string $externalColumn, string $entityTable, string $entityColumn): bool {
-    $stmt = $pdo->prepare(
-        'SELECT COUNT(*) FROM information_schema.key_column_usage '
-        . 'WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ? '
-        . 'AND referenced_table_name = ? AND referenced_column_name = ?'
-    );
-    $stmt->execute([$prefix . $externalTable, $externalColumn, $prefix . $entityTable, $entityColumn]);
-    return (int)$stmt->fetchColumn() > 0;
 }
 
 function se_updater_theme_registrations(string $root): array {
@@ -293,4 +278,100 @@ function se_updater_hyva_default_theme_parent_predicate(PDO $pdo, string $prefix
         'predicate' => $predicate,
         'reason' => $checked . ' Hyvä default theme(s) at >= 1.3.21 already have no parent',
     ];
+}
+
+/**
+ * Physical name of a logical table, as Magento's ResourceConnection::getTableName builds it:
+ * the prefix is added unless the name already starts with it.
+ */
+function se_updater_physical_table(string $prefix, string $name): string {
+    return ($prefix !== '' && strpos($name, $prefix) !== 0) ? $prefix . $name : $name;
+}
+
+/** Tables referenced by foreign keys on `$table`.`$column` (physical names). */
+function se_updater_fk_referenced_tables(PDO $pdo, string $table, string $column): array {
+    $stmt = $pdo->prepare(
+        'SELECT DISTINCT referenced_table_name FROM information_schema.key_column_usage '
+        . 'WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ? '
+        . 'AND referenced_table_name IS NOT NULL ORDER BY 1'
+    );
+    $stmt->execute([$table, $column]);
+    return array_map('strval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+}
+
+function se_updater_physical_column_is_primary(PDO $pdo, string $table, string $column): ?bool {
+    $stmt = $pdo->prepare('SELECT COLUMN_KEY FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?');
+    $stmt->execute([$table, $column]);
+    $key = $stmt->fetchColumn();
+    return $key === false ? null : (string)$key === 'PRI';
+}
+
+/**
+ * Proves Magento\Framework\Setup\ExternalFKSetup::install() would change nothing, for each
+ * relation of each MetadataPool entity. Mirrors native matching: an FK matches on the
+ * referencing column and the referenced table, never the referenced column.
+ *
+ * - Identifier in the primary key (Open Source): an FK external -> entity table must exist.
+ * - Identifier not in the primary key (Commerce Content Staging, entity_id vs row_id): no FK
+ *   external -> entity table may exist (native drops it), and for every FK on the entity
+ *   identifier (entity_id -> sequence_*) the external column must reference the same table.
+ */
+function se_updater_external_fk_predicate(PDO $pdo, string $prefix, ?object $objectManager, array $groups): array {
+    $predicate = 'external_fk_constraints_exist';
+    $result = static fn(string $action, string $reason): array
+        => ['action' => $action, 'predicate' => $predicate, 'reason' => $reason];
+    if ($objectManager === null) {
+        return $result('unknown', 'Magento object manager unavailable for metadata lookup');
+    }
+
+    try {
+        $metadataPool = $objectManager->get(\Magento\Framework\EntityManager\MetadataPool::class);
+        $checked = 0;
+        foreach ($groups as $group) {
+            $metadata = $metadataPool->getMetadata($group['entity']);
+            // Already physical: EntityMetadata::getEntityTable() applies the prefix.
+            $entityTable = (string)$metadata->getEntityTable();
+            $entityColumn = (string)$metadata->getIdentifierField();
+            if (!se_updater_physical_table_exists($pdo, $entityTable)) {
+                return $result('requires_native', 'entity table is missing: ' . $entityTable);
+            }
+            $primary = se_updater_physical_column_is_primary($pdo, $entityTable, $entityColumn);
+            if ($primary === null) {
+                return $result('unknown', 'entity identifier column is missing: ' . $entityTable . '.' . $entityColumn);
+            }
+            $identifierTargets = $primary ? [] : se_updater_fk_referenced_tables($pdo, $entityTable, $entityColumn);
+            if (!$primary && $identifierTargets === []) {
+                return $result('unknown', 'non-primary entity identifier without foreign keys is not certified: ' . $entityTable . '.' . $entityColumn);
+            }
+            foreach ($group['relations'] as $relation) {
+                [$externalName, $externalColumn] = $relation;
+                $externalTable = se_updater_physical_table($prefix, $externalName);
+                if (!se_updater_physical_table_exists($pdo, $externalTable)) {
+                    return $result('requires_native', 'external table is missing: ' . $externalTable);
+                }
+                $references = se_updater_fk_referenced_tables($pdo, $externalTable, $externalColumn);
+                $link = $externalTable . '.' . $externalColumn;
+                if ($primary) {
+                    if (!in_array($entityTable, $references, true)) {
+                        return $result('requires_native', 'missing FK ' . $link . ' -> ' . $entityTable);
+                    }
+                    $checked++;
+                    continue;
+                }
+                if (in_array($entityTable, $references, true)) {
+                    return $result('requires_native', 'FK ' . $link . ' -> ' . $entityTable . ' is dropped by native setup for non-primary identifier ' . $entityColumn);
+                }
+                foreach ($identifierTargets as $target) {
+                    if (!in_array($target, $references, true)) {
+                        return $result('requires_native', 'missing FK ' . $link . ' -> ' . $target);
+                    }
+                    $checked++;
+                }
+            }
+        }
+
+        return $result('predicate_skip', $checked . ' external FK constraints already exist');
+    } catch (Throwable $e) {
+        return $result('unknown', 'external FK predicate failed: ' . $e->getMessage());
+    }
 }
